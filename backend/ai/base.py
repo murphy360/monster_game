@@ -18,6 +18,8 @@ class GeneratedBackground(TypedDict):
     color_decision: NotRequired[dict[str, Any]]
     # True only when the background passed every check (see ``level_rules``). False after the last failed attempt.
     valid: NotRequired[bool]
+    # The detector result for the returned attempt, so the caller does not run detection again.
+    outline: NotRequired[dict[str, Any]]
 
 
 BackgroundAttemptCallback = Callable[[dict[str, Any]], Awaitable[None]]

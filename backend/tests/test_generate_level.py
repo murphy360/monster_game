@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
@@ -14,7 +15,9 @@ from PIL import Image
 from backend import storage
 from backend.ai.base import AIGenerator, BackgroundAttemptCallback, GeneratedBackground
 from backend.ai.dependencies import get_ai_generator
+from backend.ai.window_outline import outline_windows_from_image
 from backend.main import app
+from backend.routes import generate_level
 
 client = TestClient(app)
 
@@ -140,3 +143,28 @@ def test_making_sausage_run_is_not_saved(tmp_path, monkeypatch) -> None:
 
     assert len(events["layout"]) == 1
     assert _level_files(tmp_path) == []
+
+
+def test_detector_runs_once_per_level(tmp_path, monkeypatch) -> None:
+    """The generator's detector result is reused: the route does not run detection a second time."""
+    monkeypatch.setattr(storage, "LEVELS_DIR", str(tmp_path))
+    image_url = _eight_window_background()
+    outline = asyncio.run(outline_windows_from_image(image_url, "#FF00FF"))
+    background: GeneratedBackground = {
+        "image_url": image_url,
+        "window_key_color": "#FF00FF",
+        "color_decision": {"attempt": 1, "problems": []},
+        "valid": True,
+        "outline": outline,
+    }
+
+    async def _must_not_run(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise AssertionError("the route ran detection again")
+
+    monkeypatch.setattr(generate_level, "outline_windows_from_image", _must_not_run)
+
+    events = _run(background)
+
+    assert "generation_failed" not in events
+    assert len(events["layout"]) == 1
+    assert len(events["layout"][0]["windows"]) == 8

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import colorsys
 import io
@@ -775,6 +776,20 @@ async def outline_windows_from_image(
     key_color: str | tuple[int, int, int] | list[int] | None = None,
     force_key_color: bool = False,
 ) -> dict[str, Any]:
+    """Decode *image_url* and run ``outline_windows_from_bytes`` in a worker thread.
+
+    Detection is pure-Python work over every pixel and takes seconds. Running it in a thread keeps the event
+    loop free to stream progress, finish sprites and answer health checks.
+    """
+    image_bytes, _ = await _decode_image_url(image_url)
+    return await asyncio.to_thread(outline_windows_from_bytes, image_bytes, key_color, force_key_color)
+
+
+def outline_windows_from_bytes(
+    image_bytes: bytes,
+    key_color: str | tuple[int, int, int] | list[int] | None = None,
+    force_key_color: bool = False,
+) -> dict[str, Any]:
     """Build deterministic window boxes and visualization layers from chroma-key windows.
 
     The key color is resolved in this order:
@@ -786,14 +801,13 @@ async def outline_windows_from_image(
 
     Every color is matched by the one rule in ``_is_key_color``.
     """
-    image_bytes, _ = await _decode_image_url(image_url)
     source_image = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
     boundary_color = _estimate_boundary_color(source_image)
     base, crop_box, crop_applied = _crop_boundary(source_image, boundary_color)
     cropped_background_url = _encode_png_data_uri(base)
 
     width, height = base.size
-    pixels = list(base.getdata())
+    pixels = list(base.get_flattened_data())
     requested_key_color = _parse_key_color(key_color)
     if force_key_color:
         resolved_key_color = requested_key_color

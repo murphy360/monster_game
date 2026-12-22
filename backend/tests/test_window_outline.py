@@ -14,6 +14,7 @@ docstrings for _to_scoring_windows).
 import asyncio
 import base64
 import io
+import time
 
 from PIL import Image
 
@@ -671,3 +672,24 @@ def test_measured_border_color_gives_the_same_windows_as_the_exact_color() -> No
         return sorted((win["x"], win["y"], win["width"], win["height"]) for win in result["windows"])
 
     assert _boxes(exact) == _boxes(off)
+
+
+def test_event_loop_stays_responsive_during_detection() -> None:
+    """Detection runs in a worker thread: the event loop keeps ticking while a 1280x720 image is outlined."""
+    data_uri = _build_eight_window_scene(FUCHSIA, FUCHSIA)
+
+    async def _run() -> list[float]:
+        ticks: list[float] = [time.monotonic()]
+        detection = asyncio.create_task(outline_windows_from_image(data_uri, key_color="#FF00FF"))
+        while not detection.done():
+            await asyncio.sleep(0.05)
+            ticks.append(time.monotonic())
+        result = await detection
+        assert len(result["windows"]) == 8
+        return ticks
+
+    ticks = asyncio.run(_run())
+
+    gaps = [later - earlier for earlier, later in zip(ticks, ticks[1:], strict=False)]
+    assert len(ticks) > 2
+    assert max(gaps) <= 0.5, max(gaps)
