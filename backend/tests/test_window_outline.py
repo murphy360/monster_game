@@ -519,3 +519,78 @@ def test_boundary_crop_is_not_truncated_by_a_local_border_interruption() -> None
     assert edge_pixel == SCENE_COLOR
     assert edge_pixel != border_color
     assert edge_pixel != (0, 0, 0)
+
+
+A1_SIZE = (1280, 720)
+A1_BORDER = 12
+A1_OUTLINE = 2
+A1_LIME = (167, 239, 70)
+A1_WINDOW_SIZE = (120, 150)
+
+
+def _a1_window_boxes() -> list[tuple[int, int, int, int]]:
+    """Eight 120x150 windows in two rows of four, well inside the border."""
+    width, _ = A1_SIZE
+    w, h = A1_WINDOW_SIZE
+    gap = (width - 4 * w) // 5
+    boxes = []
+    for y0 in (120, 420):
+        for col in range(4):
+            x0 = gap + col * (w + gap)
+            boxes.append((x0, y0, x0 + w, y0 + h))
+    return boxes
+
+
+def _build_a1_scene(scene_color: tuple[int, int, int], with_border: bool) -> str:
+    """A 1280x720 scene: optionally a 12 px lime border band with a 2 px black line inside it, and eight lime
+    windows, each with a 2 px black outline."""
+    width, height = A1_SIZE
+    image = Image.new("RGB", A1_SIZE, scene_color)
+    pixels = image.load()
+
+    if with_border:
+        for y in range(height):
+            for x in range(width):
+                edge = min(x, y, width - 1 - x, height - 1 - y)
+                if edge < A1_BORDER:
+                    pixels[x, y] = A1_LIME
+                elif edge < A1_BORDER + A1_OUTLINE:
+                    pixels[x, y] = (0, 0, 0)
+
+    for x0, y0, x1, y1 in _a1_window_boxes():
+        for y in range(y0 - 2, y1 + 2):
+            for x in range(x0 - 2, x1 + 2):
+                pixels[x, y] = (0, 0, 0)
+        for y in range(y0, y1):
+            for x in range(x0, x1):
+                pixels[x, y] = A1_LIME
+
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
+
+
+def test_night_scene_is_not_over_cropped() -> None:
+    """A dark scene (darker than the near-black threshold) must not be read as border: the crop stops just past
+    the border band and its outline, instead of running into the sky to the scan limit."""
+    data_uri = _build_a1_scene((8, 8, 20), with_border=True)
+
+    result = asyncio.run(outline_windows_from_image(data_uri, key_color="#A7EF46"))
+
+    assert result["boundary_crop_applied"]
+    for side in ("left", "top", "right", "bottom"):
+        assert 12 <= result["boundary_crop_box"][side] <= 20, (side, result["boundary_crop_box"])
+    assert len(result["windows"]) == 8
+
+
+def test_scene_without_a_border_is_not_cropped() -> None:
+    """A uniform edge that is not a key color (a plain sky) is scene, not border: nothing is cropped, and the sky
+    is not taken as the border or the key color."""
+    data_uri = _build_a1_scene((120, 170, 220), with_border=False)
+
+    result = asyncio.run(outline_windows_from_image(data_uri, key_color="#A7EF46"))
+
+    assert result["boundary_color"] is None
+    assert result["boundary_crop_applied"] is False
+    assert (result["board_width"], result["board_height"]) == A1_SIZE
+    assert len(result["windows"]) == 8
