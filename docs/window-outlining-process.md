@@ -37,6 +37,8 @@ The image is then resized to 1280x720.
 - File: `backend/ai/window_outline.py`
 - Function: `outline_windows_from_image(image_url, key_color, force_key_color=False)`
 
+Detection runs in a worker thread, once per attempt: `outline_windows_from_image` decodes the image and hands it to `outline_windows_from_bytes` through `asyncio.to_thread`, and the route reuses the generator's result.
+
 The steps are:
 
 1. **Measure the border.** The middle of each edge is sampled. If the edge has one uniform color, and that color is a key color, it is the border. A uniform edge in any other color, such as a plain sky, is scene, not border.
@@ -63,7 +65,7 @@ Values are made integers, clamped inside the board, sorted, and given ids.
 
 ## Who calls it
 
-- `POST /generate-level` (`backend/routes/generate_level.py`): during generation, once per attempt in the adapter, then again on the final background.
+- `POST /generate-level` (`backend/routes/generate_level.py`): during generation, once per attempt in the adapter. The route reuses the result for the returned attempt.
 - `POST /serve-assets` (`backend/routes/serve_assets.py`): the Test page, for any uploaded image.
 - `backend/routes/levels.py`: the Review page's preview, apply and reprocess actions on saved levels.
 
@@ -76,5 +78,5 @@ Values are made integers, clamped inside the board, sorted, and given ids.
 ## Known limits
 
 - The image model does not always follow the prompt. It may skip the border, tint the key color, or paint too many windows.
-- Detection runs in pure Python and takes a few seconds per image.
+- Detection runs in pure Python and takes a few seconds per image. It runs in a worker thread, so the server stays responsive meanwhile.
 - Saved levels made with the old orange key color still load. They can be detected again from the Review page.

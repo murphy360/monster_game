@@ -347,10 +347,12 @@ async def generate_level(
         windows: list[dict[str, int]] = []
         background_valid = False
         problems: list[str] = []
+        precomputed_outline: dict[str, Any] | None = None
 
         if bg_task is not None:
             generated_background: dict[str, Any] = await bg_task
             background_valid = bool(generated_background.get("valid", True))
+            precomputed_outline = generated_background.get("outline")
             background_url = generated_background.get("image_url", "")
             original_background_url = background_url
             window_key_color = str(generated_background.get("window_key_color") or window_key_color)
@@ -365,7 +367,10 @@ async def generate_level(
 
         if background_url:
             try:
-                outlined = await outline_windows_from_image(background_url, window_key_color)
+                # The generator already ran detection on this picture; run it here only when it did not.
+                outlined = precomputed_outline
+                if not outlined:
+                    outlined = await outline_windows_from_image(background_url, window_key_color)
                 cropped_background_url = str(outlined.get("cropped_background_url") or "")
                 background_url = outlined.get("processed_background_url", background_url)
                 overlay_url = outlined.get("overlay_url", "")

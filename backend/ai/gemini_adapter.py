@@ -16,6 +16,7 @@ loaded by python-dotenv). Model IDs can be overridden with
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
@@ -217,6 +218,7 @@ class GeminiAdapter(AIGenerator):
         try:
             last_key_color = self.WINDOW_KEY_COLORS[0]
             last_image_url = ""
+            last_outline: dict[str, Any] | None = None
             last_decision: dict[str, Any] = {
                 "supported_key_colors": list(self.WINDOW_KEY_COLORS),
                 "message": "No attempts completed",
@@ -258,7 +260,8 @@ class GeminiAdapter(AIGenerator):
                     f"Attempt variation {attempt}: emphasize clean, empty opening interiors suitable for sprite pop-outs."
                 )
                 image_bytes, _ = await self._generate_image_bytes(prompt, aspect_ratio="16:9")
-                fixed = self._resize_background_to_canvas(
+                fixed = await asyncio.to_thread(
+                    self._resize_background_to_canvas,
                     image_bytes,
                     self.BACKGROUND_WIDTH,
                     self.BACKGROUND_HEIGHT,
@@ -275,6 +278,7 @@ class GeminiAdapter(AIGenerator):
                 if has_occupied_windows:
                     problems.append("A window already has a character in it.")
                 last_key_color = selected_key_color
+                last_outline = outlined
                 last_image_url = attempt_image_url
                 last_decision = {
                     "supported_key_colors": list(self.WINDOW_KEY_COLORS),
@@ -320,6 +324,7 @@ class GeminiAdapter(AIGenerator):
                         "window_key_color": selected_key_color,
                         "color_decision": last_decision,
                         "valid": True,
+                        "outline": outlined,
                     }
 
                 logger.warning(
@@ -343,6 +348,7 @@ class GeminiAdapter(AIGenerator):
                 "window_key_color": last_key_color,
                 "color_decision": last_decision,
                 "valid": False,
+                **({"outline": last_outline} if last_outline is not None else {}),
             }
         except Exception as exc:
             logger.warning("Strict background generation failed; returning no background: %s", exc)
@@ -412,6 +418,6 @@ class GeminiAdapter(AIGenerator):
             "vivid colours, game sprite style."
         )
         image_bytes, _ = await self._generate_image_bytes(prompt, aspect_ratio="1:1")
-        stripped = self._strip_white_background(image_bytes)
+        stripped = await asyncio.to_thread(self._strip_white_background, image_bytes)
         b64 = base64.b64encode(stripped).decode()
         return "data:image/png;base64," + b64
