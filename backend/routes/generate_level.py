@@ -307,7 +307,7 @@ async def generate_level(
             except Exception as exc:
                 logger.warning("Background generation failed: %s", exc)
                 generation_warnings.append("Background generation failed.")
-                return {"image_url": "", "window_key_color": "#A7EF46"}
+                return {"image_url": "", "window_key_color": "#FF00FF"}
 
         bg_task: asyncio.Task[dict[str, str]] | None = None
         if request.generate_images:
@@ -384,7 +384,7 @@ async def generate_level(
         cropped_background_url = ""
         background_url = ""
         overlay_url = ""
-        window_key_color = str(config.get("window_key_color") or "#A7EF46")
+        window_key_color = str(config.get("window_key_color") or "#FF00FF")
         boundary_color = ""
         candidate_key_colors: list[str] = []
         color_decision: dict[str, Any] | None = None
@@ -398,7 +398,7 @@ async def generate_level(
                 # Use last streamed background attempt so we can still finalize/save a reviewable level.
                 generated_background = {
                     "image_url": (latest_background_attempt or {}).get("url", ""),
-                    "window_key_color": (latest_background_attempt or {}).get("window_key_color", "#A7EF46"),
+                    "window_key_color": (latest_background_attempt or {}).get("window_key_color", "#FF00FF"),
                     "color_decision": (latest_background_attempt or {}).get("color_decision", {}),
                 }
                 generation_warnings.append(

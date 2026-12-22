@@ -75,7 +75,7 @@ stateDiagram-v2
   - `background_attempt`: attempt number and status (`retrying`/`success`).
 - Validation combines:
     - Gemini occupied-window check (`has_occupied_windows`).
-    - Local deterministic key-color scoring/window count over the supported mask colors.
+    - Local deterministic window count, using the requested key color: fuchsia `#FF00FF` on attempts 1 and 2, lime `#A7EF46` after that.
 - If backend validation stalls after an attempt image is already available, the server finalizes from the latest attempt instead of hanging indefinitely.
 
 4. Window selection cascade
