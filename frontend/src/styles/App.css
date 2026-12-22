@@ -757,6 +757,11 @@ body {
   overflow: hidden;
   box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5);
   background: #0a0f1c;
+  /* Touch: no zoom on a fast double tap, no text selection, no grey tap flash. */
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
 }
 
 .game-board-image {
@@ -905,6 +910,32 @@ body {
 .monster-sprite {
   user-select: none;
   -webkit-user-drag: none;
+  /* The window under it takes the tap. */
+  pointer-events: none;
+}
+
+.hit-pop {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #ffd700;
+  font-size: clamp(1.4rem, 4vw, 2.6rem);
+  font-weight: 900;
+  text-shadow: 0 0 8px rgba(0, 0, 0, 0.75);
+  pointer-events: none;
+}
+
+.mute-btn {
+  min-width: 48px;
+  min-height: 48px;
+  font-size: 1.5rem;
+  line-height: 1;
+  background: transparent;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  border-radius: 8px;
+  cursor: pointer;
 }
 
 .miss-marker {
