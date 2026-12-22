@@ -54,20 +54,12 @@ class GeminiAdapter(AIGenerator):
     # TARGET_WINDOW_COUNT_MAX, but ornate multi-story themes (castles, etc.)
     # can still overshoot it; only reject and retry when it's badly off.
     MAX_ACCEPTABLE_WINDOW_COUNT = 15
-    WINDOW_KEY_COLORS = (
-        "#A7EF46",
-        "#FF00FF",
-        "#FF6A13",
-    )
+    # Fuchsia is the default key color. Lime is the second choice, used from the third attempt on.
+    WINDOW_KEY_COLORS = ("#FF00FF", "#A7EF46")
     WINDOW_KEY_COLOR_LABELS = {
-        "#A7EF46": "neon lime",
         "#FF00FF": "neon fuchsia",
-        "#FF6A13": "vivid orange",
+        "#A7EF46": "neon lime",
     }
-    KEY_COLOR_TOP_WINDOW_COUNT = 5
-    KEY_COLOR_MODEL_MATCH_BONUS = 5000.0
-    KEY_COLOR_BOUNDARY_MATCH_BONUS = 12000.0
-    KEY_COLOR_ABSURD_BOX_AREA_RATIO = 0.22
 
     def __init__(self) -> None:
         api_key = os.getenv("GEMINI_API_KEY")
@@ -223,147 +215,6 @@ class GeminiAdapter(AIGenerator):
         """Return a human-friendly text alias for a supported key color."""
         return cls.WINDOW_KEY_COLOR_LABELS.get(color, "key color")
 
-    @classmethod
-    def _normalize_key_color_choice(cls, value: str) -> str | None:
-        """Resolve a model-returned key color that may be hex or text label."""
-        normalized = value.strip().lower()
-        if not normalized:
-            return None
-
-        for color in cls.WINDOW_KEY_COLORS:
-            if normalized == color.lower():
-                return color
-
-        for color, label in cls.WINDOW_KEY_COLOR_LABELS.items():
-            if normalized == label.lower():
-                return color
-
-        return None
-
-    async def _choose_key_color_for_theme(self, theme: str) -> tuple[str, str]:
-        """Ask the text model to choose the best mask color from supported options."""
-        options_text = self._window_key_color_list_text()
-        prompt = (
-            "You are choosing a chroma-key mask color for a game background. "
-            f"Theme: {theme}. "
-            f"Allowed colors: {options_text}. "
-            "Choose the single color that is MOST visually distinct from the likely scene palette for this theme. "
-            "Prioritize avoiding likely dominant scene hues. "
-            'Respond with ONLY JSON: {"window_key_color": "#RRGGBB or color label"}.'
-        )
-        response = await self._client.aio.models.generate_content(
-            model=self._text_model,
-            contents=prompt,
-        )
-        parsed = self._safe_load_json(response.text or "", {})
-        model_returned_raw = str(parsed.get("window_key_color", "")).strip()
-        normalized_choice = self._normalize_key_color_choice(model_returned_raw)
-        if normalized_choice is not None:
-            return normalized_choice, normalized_choice
-        return self.WINDOW_KEY_COLORS[0], model_returned_raw
-
-    async def _select_best_key_color(
-        self,
-        image_bytes: bytes,
-        preferred_key_color: str | None = None,
-    ) -> dict[str, Any]:
-        """Pick the best key color by evaluating all supported candidates on the generated image."""
-        image_data_uri = "data:image/png;base64," + base64.b64encode(image_bytes).decode()
-        image_area = self.BACKGROUND_WIDTH * self.BACKGROUND_HEIGHT
-        best_color = self.WINDOW_KEY_COLORS[0]
-        best_count = 0
-        best_windows: list[dict[str, Any]] = []
-        best_score = float("-inf")
-        candidate_scores: list[dict[str, Any]] = []
-
-        boundary_probe = await outline_windows_from_image(
-            image_data_uri,
-            preferred_key_color or self.WINDOW_KEY_COLORS[0],
-            allow_key_fallback=False,
-        )
-        boundary_color = str(boundary_probe.get("boundary_color") or "").upper()
-
-        candidate_colors = list(self.WINDOW_KEY_COLORS)
-        if (
-            boundary_color.startswith("#")
-            and len(boundary_color) == 7
-            and boundary_color not in candidate_colors
-        ):
-            candidate_colors.append(boundary_color)
-
-        for color in candidate_colors:
-            outlined = await outline_windows_from_image(
-                image_data_uri,
-                color,
-                allow_key_fallback=False,
-                force_key_color=True,
-            )
-            windows = outlined.get("windows", [])
-            scoring_windows = outlined.get("scoring_windows", [])
-            window_count = len(scoring_windows)
-
-            window_areas = sorted(
-                (int(win.get("width", 0)) * int(win.get("height", 0)) for win in scoring_windows),
-                reverse=True,
-            )
-            top_window_areas = window_areas[: self.KEY_COLOR_TOP_WINDOW_COUNT]
-            total_area = sum(window_areas)
-            top_window_area = sum(top_window_areas)
-            largest_area = window_areas[0] if window_areas else 0
-            has_absurdly_large_box = largest_area > image_area * self.KEY_COLOR_ABSURD_BOX_AREA_RATIO
-
-            score = float(top_window_area) - float(largest_area * 0.35)
-            if window_count == 0:
-                score = -2000.0
-            elif window_count < 4 or window_count > 30:
-                score *= 0.6
-
-            if has_absurdly_large_box:
-                score = -10000.0
-
-            if (
-                preferred_key_color
-                and color == preferred_key_color
-                and window_count > 0
-                and not has_absurdly_large_box
-            ):
-                score += self.KEY_COLOR_MODEL_MATCH_BONUS
-
-            boundary_bonus_applied = False
-            if boundary_color and color == boundary_color and window_count > 0 and not has_absurdly_large_box:
-                score += self.KEY_COLOR_BOUNDARY_MATCH_BONUS
-                boundary_bonus_applied = True
-
-            candidate_scores.append(
-                {
-                    "key_color": color,
-                    "window_count": window_count,
-                    "windows": scoring_windows,
-                    "total_area": total_area,
-                    "top_window_area": top_window_area,
-                    "top_window_areas": top_window_areas,
-                    "largest_area": largest_area,
-                    "has_absurdly_large_box": has_absurdly_large_box,
-                    "boundary_bonus_applied": boundary_bonus_applied,
-                    "score": score,
-                }
-            )
-
-            if score > best_score:
-                best_score = score
-                best_color = color
-                best_count = window_count
-                best_windows = windows  # already strict-validated + padded, safe for gameplay
-
-        return {
-            "selected_key_color": best_color,
-            "selected_window_count": best_count,
-            "selected_windows": best_windows,
-            "candidate_scores": candidate_scores,
-            "candidate_key_colors": candidate_colors,
-            "boundary_color": boundary_color or None,
-        }
-
     async def generate_background(
         self,
         theme: str,
@@ -378,7 +229,7 @@ class GeminiAdapter(AIGenerator):
                 "message": "No attempts completed",
             }
             for attempt in range(1, self.BACKGROUND_MAX_RETRIES + 1):
-                chosen_key_color, model_returned_key_color = await self._choose_key_color_for_theme(theme)
+                chosen_key_color = self.WINDOW_KEY_COLORS[0] if attempt <= 2 else self.WINDOW_KEY_COLORS[1]
                 chosen_key_color_label = self._window_key_color_label(chosen_key_color)
                 other_key_colors = [c for c in self.WINDOW_KEY_COLORS if c != chosen_key_color]
                 other_key_colors_text = ", ".join(
@@ -392,8 +243,7 @@ class GeminiAdapter(AIGenerator):
                     "in total - no more, even if the architecture style (e.g. a tall or multi-story building) would "
                     "suggest more floors or windows than that; treat any additional windows as shuttered, painted "
                     "over, or simply omitted from the facade. "
-                    f"This scene uses a chroma-key mask color of {chosen_key_color} ({chosen_key_color_label}), "
-                    "picked in advance because it is the most visually distinct color from this theme's expected palette. "
+                    f"This scene uses a chroma-key mask color of {chosen_key_color} ({chosen_key_color_label}). "
                     "Use ONLY that exact color for opening interiors and for one solid outer border band. "
                     f"{chosen_key_color} is a technical chroma-key marker, like a video-production green screen - it is "
                     "NOT a material or lit surface that exists within the scene. Render it as a completely flat, "
@@ -419,33 +269,28 @@ class GeminiAdapter(AIGenerator):
                     self.BACKGROUND_HEIGHT,
                 )
                 has_occupied_windows = await self._has_occupied_windows(fixed, "image/png")
-                selection = await self._select_best_key_color(
-                    fixed,
-                    preferred_key_color=(
-                        model_returned_key_color
-                        if model_returned_key_color in self.WINDOW_KEY_COLORS
-                        else None
-                    ),
-                )
-                selected_key_color = str(selection.get("selected_key_color") or self.WINDOW_KEY_COLORS[0])
-                selected_window_count = int(selection.get("selected_window_count") or 0)
-                last_key_color = selected_key_color
                 attempt_image_url = "data:image/png;base64," + base64.b64encode(fixed).decode()
+                outlined = await outline_windows_from_image(attempt_image_url, chosen_key_color)
+                selected_key_color = outlined["window_key_color"]
+                selected_window_count = len(outlined["windows"])
+                last_key_color = selected_key_color
                 last_image_url = attempt_image_url
                 last_decision = {
                     "supported_key_colors": list(self.WINDOW_KEY_COLORS),
-                    "candidate_key_colors": selection.get(
-                        "candidate_key_colors", list(self.WINDOW_KEY_COLORS)
-                    ),
-                    "model_returned_key_color": model_returned_key_color,
-                    "model_returned_supported": model_returned_key_color in self.WINDOW_KEY_COLORS,
+                    "candidate_key_colors": outlined["candidate_key_colors"],
                     "prompt_requested_key_color": chosen_key_color,
                     "selected_key_color": selected_key_color,
                     "selected_window_count": selected_window_count,
-                    "boundary_color": selection.get("boundary_color"),
+                    "boundary_color": outlined["boundary_color"],
                     "has_occupied_windows": has_occupied_windows,
                     "attempt": attempt,
-                    "candidate_scores": selection.get("candidate_scores", []),
+                    "candidate_scores": [
+                        {
+                            "key_color": selected_key_color,
+                            "window_count": selected_window_count,
+                            "windows": outlined["windows"],
+                        }
+                    ],
                 }
 
                 is_valid_attempt = (
@@ -483,7 +328,7 @@ class GeminiAdapter(AIGenerator):
                     has_occupied_windows,
                     selected_key_color,
                     selected_window_count,
-                    selection.get("boundary_color"),
+                    outlined["boundary_color"],
                 )
 
             logger.warning(
