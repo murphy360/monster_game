@@ -31,26 +31,22 @@ stateDiagram-v2
             EmitBackgroundImage --> EmitBackgroundAttempt : event: background_attempt
             EmitBackgroundAttempt --> AttemptLoop : retrying
             EmitBackgroundAttempt --> BackgroundAccepted : success
-
-            AttemptLoop --> BackgroundStallFallback : stall after attempt image
-            BackgroundStallFallback --> BackgroundAccepted : finalize using latest attempt
+            EmitBackgroundAttempt --> BackgroundRejected : last attempt failed
         }
     }
 
     EmitSpriteCount --> ParallelWork
     ParallelWork --> OutlineWindows : boundary crop + mask removal + window outlining
 
-    OutlineWindows --> UseOutlinedWindows : windows found
-    OutlineWindows --> UseSelectedWindows : fallback to color_decision.selected_windows
-    OutlineWindows --> UseConfigWindows : fallback to config windows
+    OutlineWindows --> PlayableWindows : playable_windows + level_problems
 
-    UseOutlinedWindows --> BuildLayout
-    UseSelectedWindows --> BuildLayout
-    UseConfigWindows --> BuildLayout
+    PlayableWindows --> BuildLayout : valid level (6 to 9 playable windows)
+    PlayableWindows --> EmitGenerationFailed : not valid, or background rejected or empty
 
     BuildLayout --> EmitLayout : event: layout
-    EmitLayout --> SaveLevel : persist level JSON
+    EmitLayout --> SaveLevel : persist level JSON (not in Making Sausage)
     SaveLevel --> EmitDone : event: done
+    EmitGenerationFailed --> EmitDone : event: generation_failed, nothing saved
     EmitDone --> [*]
 
     OpenSSERequest --> ErrorState : request/stream error
@@ -73,26 +69,26 @@ stateDiagram-v2
 - Each attempt can emit:
   - `background_image`: preview image for that attempt.
   - `background_attempt`: attempt number and status (`retrying`/`success`).
-- Validation combines:
-    - Gemini occupied-window check (`has_occupied_windows`).
-    - Local deterministic window count, using the requested key color: fuchsia `#FF00FF` on attempts 1 and 2, lime `#A7EF46` after that.
-- If backend validation stalls after an attempt image is already available, the server finalizes from the latest attempt instead of hanging indefinitely.
+- There are up to 3 attempts. Attempts 1 and 2 ask for fuchsia `#FF00FF`; attempt 3 asks for lime `#A7EF46`.
+- An attempt is valid when both hold:
+    - Gemini occupied-window check (`has_occupied_windows`) is false.
+    - `level_problems` is empty: the level has 6 to 9 playable windows (`backend/ai/level_rules.py`).
+- While a retry runs, the loading line reads "Attempt 2 of 3: the last picture didn't have enough windows."
+- The server waits for the background task to finish. It never cancels a retry.
 
-4. Window selection cascade
-- Preferred: outlined windows from final background processing.
-- Fallback 1: `color_decision.selected_windows`.
-- Fallback 2: config windows.
+4. Windows
+- The level's windows are `playable_windows` of the outlined windows: big enough, not overlapping, at most 9.
+- Window positions from the text model are never used. There is no fallback.
 
 5. Finalization
-- `layout` emitted with background URLs, windows, and metadata.
-- Level is saved.
-- `done` emitted.
+- Valid level: `layout` is emitted with background URLs, windows, and metadata. The level is saved, except in Making Sausage. `done` is emitted.
+- Not valid: `generation_failed` is emitted with `{attempts, problems}`, then `done`. No `layout`, nothing saved. The player sees "Couldn't build a good level", with Try again and Saved levels.
 
 ## Notes
 
 - In Making Sausage mode, background images are surfaced as soon as each attempt returns.
 - The UI timeout is a countdown indicator, not a hard cancellation of the backend request.
-- A level can still be saved/reviewed when sprites and a background attempt image exist, even if strict validation did not fully complete.
+- A level that fails the rule is never saved or shown as playable.
 
 ## Sequence Diagram
 
@@ -110,7 +106,7 @@ sequenceDiagram
     C->>B: POST /generate-level (SSE)
 
     B->>G: generate_level_config(theme)
-    G-->>B: config (title, monster descriptions, hints)
+    G-->>B: config (title, monster names and descriptions)
     B-->>C: event sprite_count
 
     par Sprite generation (concurrent)
@@ -120,7 +116,7 @@ sequenceDiagram
             B-->>C: event sprite(index, url)
         end
     and Background generation (concurrent)
-        loop attempt 1..N
+        loop attempt 1..3
             B->>G: generate background image
             G-->>B: attempt image
             opt Making Sausage mode
@@ -130,8 +126,9 @@ sequenceDiagram
 
             B->>G: occupied-window check on attempt image
             G-->>B: has_occupied_windows true/false
-            B->>W: score supported key colors on attempt image
-            W-->>B: selected_key_color + candidate_scores
+            B->>W: outline_windows_from_image(attempt image, requested key color)
+            W-->>B: windows + key color
+            note over B: playable_windows + level_problems
             alt valid
                 break accept image
             else retry
@@ -139,25 +136,24 @@ sequenceDiagram
             end
         end
 
-        alt stalls after attempt image
-            note over B: finalize from latest attempt image
-        end
     end
 
     B->>W: outline_windows_from_image(background, selected key color)
     W-->>B: windows + cropped background + processed background + overlay + boundary metadata
 
-    alt no outlined windows
-        B->>B: fallback to color_decision.selected_windows
-    end
-    alt still none
-        B->>B: fallback to config windows
-    end
+    B->>B: playable_windows + level_problems
 
-    B-->>C: event layout (backgrounds, windows, metadata)
-    B->>S: save_level(level JSON)
-    S-->>B: saved
-    B-->>C: event done
-
-    C-->>U: Render playable/reviewable level
+    alt valid level
+        B-->>C: event layout (backgrounds, windows, metadata)
+        opt not Making Sausage
+            B->>S: save_level(level JSON)
+            S-->>B: saved
+        end
+        B-->>C: event done
+        C-->>U: Render playable level
+    else not valid
+        B-->>C: event generation_failed (attempts, problems)
+        B-->>C: event done
+        C-->>U: Couldn't build a good level: Try again or Saved levels
+    end
 ```
