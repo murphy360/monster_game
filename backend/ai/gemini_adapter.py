@@ -31,6 +31,7 @@ from google.genai import types as genai_types
 from PIL import Image
 
 from .base import AIGenerator, BackgroundAttemptCallback, GeneratedBackground
+from .level_rules import MAX_WINDOWS, MIN_WINDOWS, level_problems, playable_windows
 from .window_outline import outline_windows_from_image
 
 load_dotenv()
@@ -47,13 +48,9 @@ class GeminiAdapter(AIGenerator):
     DEFAULT_IMAGE_MODEL = "gemini-2.5-flash-image"
     BACKGROUND_WIDTH = 1280
     BACKGROUND_HEIGHT = 720
-    BACKGROUND_MAX_RETRIES = 2
-    TARGET_WINDOW_COUNT_MIN = 6
-    TARGET_WINDOW_COUNT_MAX = 9
-    # Generous ceiling for the accept/retry check below - the prompt asks for
-    # TARGET_WINDOW_COUNT_MAX, but ornate multi-story themes (castles, etc.)
-    # can still overshoot it; only reject and retry when it's badly off.
-    MAX_ACCEPTABLE_WINDOW_COUNT = 15
+    BACKGROUND_MAX_RETRIES = 3
+    TARGET_WINDOW_COUNT_MIN = MIN_WINDOWS
+    TARGET_WINDOW_COUNT_MAX = MAX_WINDOWS
     # Fuchsia is the default key color. Lime is the second choice, used from the third attempt on.
     WINDOW_KEY_COLORS = ("#FF00FF", "#A7EF46")
     WINDOW_KEY_COLOR_LABELS = {
@@ -84,10 +81,6 @@ class GeminiAdapter(AIGenerator):
             "Return ONLY a JSON object (no markdown fences) with this exact shape:\n"
             "{\n"
             '  "title": "<level name>",\n'
-            '  "windows": [\n'
-            '    {"id": 1, "x": <int>, "y": <int>, "width": <int>, "height": <int>},\n'
-            "    ... (6-8 windows, coordinates fit a 1280x720 canvas)\n"
-            "  ],\n"
             '  "monster_names": ["<short spooky name for monster 1>", ...],\n'
             '  "monster_flavor": ["<one short punchy tagline for monster 1>", ...],\n'
             '  "monster_descriptions": ["<detailed image-generation description for monster 1>", ...]\n'
@@ -243,6 +236,8 @@ class GeminiAdapter(AIGenerator):
                     "in total - no more, even if the architecture style (e.g. a tall or multi-story building) would "
                     "suggest more floors or windows than that; treat any additional windows as shuttered, painted "
                     "over, or simply omitted from the facade. "
+                    "Make every window opening large: each at least one tenth of the image width and one eighth of "
+                    "the image height, with clear wall between neighbouring openings. "
                     f"This scene uses a chroma-key mask color of {chosen_key_color} ({chosen_key_color_label}). "
                     "Use ONLY that exact color for opening interiors and for one solid outer border band. "
                     f"{chosen_key_color} is a technical chroma-key marker, like a video-production green screen - it is "
@@ -273,6 +268,12 @@ class GeminiAdapter(AIGenerator):
                 outlined = await outline_windows_from_image(attempt_image_url, chosen_key_color)
                 selected_key_color = outlined["window_key_color"]
                 selected_window_count = len(outlined["windows"])
+                playable = playable_windows(
+                    outlined["windows"], outlined["board_width"], outlined["board_height"]
+                )
+                problems = level_problems(playable, outlined["board_width"], outlined["board_height"])
+                if has_occupied_windows:
+                    problems.append("A window already has a character in it.")
                 last_key_color = selected_key_color
                 last_image_url = attempt_image_url
                 last_decision = {
@@ -281,6 +282,8 @@ class GeminiAdapter(AIGenerator):
                     "prompt_requested_key_color": chosen_key_color,
                     "selected_key_color": selected_key_color,
                     "selected_window_count": selected_window_count,
+                    "playable_window_count": len(playable),
+                    "problems": problems,
                     "boundary_color": outlined["boundary_color"],
                     "has_occupied_windows": has_occupied_windows,
                     "attempt": attempt,
@@ -293,9 +296,7 @@ class GeminiAdapter(AIGenerator):
                     ],
                 }
 
-                is_valid_attempt = (
-                    not has_occupied_windows and 0 < selected_window_count <= self.MAX_ACCEPTABLE_WINDOW_COUNT
-                )
+                is_valid_attempt = not has_occupied_windows and not problems
 
                 if on_attempt is not None:
                     attempt_status = "success" if is_valid_attempt else "retrying"
@@ -318,28 +319,30 @@ class GeminiAdapter(AIGenerator):
                         "image_url": attempt_image_url,
                         "window_key_color": selected_key_color,
                         "color_decision": last_decision,
+                        "valid": True,
                     }
 
                 logger.warning(
                     "Background generation attempt %s/%s failed validation (occupied_windows=%s, "
-                    "selected_key=%s, selected_windows=%s, boundary_color=%s); retrying",
+                    "selected_key=%s, selected_windows=%s, boundary_color=%s, problems=%s); retrying",
                     attempt,
                     self.BACKGROUND_MAX_RETRIES,
                     has_occupied_windows,
                     selected_key_color,
                     selected_window_count,
                     outlined["boundary_color"],
+                    problems,
                 )
 
             logger.warning(
-                "Unable to generate a background with valid windows after %s attempts; "
-                "finalizing with the last attempt's image so a background still renders",
+                "Unable to generate a background with valid windows after %s attempts",
                 self.BACKGROUND_MAX_RETRIES,
             )
             return {
                 "image_url": last_image_url,
                 "window_key_color": last_key_color,
                 "color_decision": last_decision,
+                "valid": False,
             }
         except Exception as exc:
             logger.warning("Strict background generation failed; returning no background: %s", exc)
@@ -350,6 +353,7 @@ class GeminiAdapter(AIGenerator):
                     "supported_key_colors": list(self.WINDOW_KEY_COLORS),
                     "message": f"Background generation failed: {exc}",
                 },
+                "valid": False,
             }
 
     async def extract_bounding_boxes(self, image_url: str) -> list[dict[str, Any]]:

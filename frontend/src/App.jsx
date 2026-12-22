@@ -44,9 +44,9 @@ export default function App() {
   const [savedLevels, setSavedLevels] = useState([]);
   const [showLevelsList, setShowLevelsList] = useState(false);
   const [backgroundAttempt, setBackgroundAttempt] = useState(0);
-  const [backgroundMaxAttempts, setBackgroundMaxAttempts] = useState(2);
+  const [backgroundMaxAttempts, setBackgroundMaxAttempts] = useState(3);
   const [, setBackgroundStatus] = useState('');
-  const [manualSelectionMode, setManualSelectionMode] = useState(false);
+  const [generationFailure, setGenerationFailure] = useState(null); // { theme, problems }
   const [makingSausageBackground, setMakingSausageBackground] = useState(null);
   const [makingSausageBackgroundAttempts, setMakingSausageBackgroundAttempts] = useState([]);
   const [selectedPreviewColor, setSelectedPreviewColor] = useState('');
@@ -125,8 +125,9 @@ export default function App() {
     setMonstersMeta([]);
     setLoadingPhase('Preparing monsters…');
     setBackgroundAttempt(0);
-    setBackgroundMaxAttempts(2);
+    setBackgroundMaxAttempts(3);
     setBackgroundStatus('');
+    setGenerationFailure(null);
     setMakingSausageBackground(null);
     setMakingSausageBackgroundAttempts([]);
     setSelectedPreviewColor('');
@@ -216,6 +217,12 @@ export default function App() {
                 setBackgroundMaxAttempts(payload.max_attempts);
               }
               setBackgroundStatus(payload.status ?? '');
+              const maxAttempts = payload.max_attempts || backgroundMaxAttempts;
+              if (payload.status === 'retrying' && payload.attempt < maxAttempts) {
+                setLoadingPhase(
+                  `Attempt ${payload.attempt + 1} of ${maxAttempts}: the last picture didn't have enough windows.`,
+                );
+              }
               updateReviewDraft({
                 background_attempt: payload.attempt ?? 0,
                 background_max_attempts: payload.max_attempts ?? backgroundMaxAttempts,
@@ -259,22 +266,23 @@ export default function App() {
 
               updateReviewDraft({
                 ...payload,
-                generation_phase: payload.manual_selection_required ? 'manual-selection' : 'layout',
+                generation_phase: 'layout',
               });
 
-              if (payload.manual_selection_required) {
-                setLevelData(payload);
-                setManualSelectionMode(true);
-                setGenerationTimedOut(false);
-              } else {
-                setLevelData(payload);
-                setLoading(false);
-                setLoadingPhase('');
-                setBackgroundAttempt(0);
-                setBackgroundMaxAttempts(2);
-                setBackgroundStatus('');
-                setGenerationTimedOut(false);
-              }
+              setLevelData(payload);
+              setLoading(false);
+              setLoadingPhase('');
+              setBackgroundAttempt(0);
+              setBackgroundMaxAttempts(3);
+              setBackgroundStatus('');
+              setGenerationTimedOut(false);
+            } else if (pendingEvent === 'generation_failed') {
+              setGenerationFailure({ theme, problems: payload.problems ?? [] });
+              setLoading(false);
+              setLoadingPhase('');
+              setBackgroundAttempt(0);
+              setBackgroundStatus('');
+              setGenerationTimedOut(false);
             } else if (pendingEvent === 'done') {
               fetchSavedLevels();
             }
@@ -331,6 +339,7 @@ export default function App() {
     setLoading(true);
     setError(null);
     setShowLevelsList(false);
+    setGenerationFailure(null);
     try {
       const res = await fetch(`/levels/${id}`);
       if (!res.ok) throw new Error(`Server error: ${res.status}`);
@@ -486,52 +495,40 @@ export default function App() {
             </button>
           ))}
         </div>
-      ) : levelData ? (
-        manualSelectionMode ? (
-          <div className="manual-selection-screen">
-            <div className="manual-selection-panel">
-              <h2>Window Detection Failed</h2>
-              <p>
-                Automatic window detection couldn&apos;t find exactly where the windows are. Using
-                fallback windows based on the level configuration.
-              </p>
-              <div
-                className="manual-selection-preview"
-                style={{ aspectRatio: `${levelData.board_width} / ${levelData.board_height}` }}
-              >
-                <img src={levelData.background_url || FALLBACK_BACKGROUND} alt="Background" />
-              </div>
-              <div className="manual-selection-controls">
+      ) : generationFailure ? (
+        <div className="generation-failed-screen">
+          <div className="generation-failed-panel">
+            <h2>Couldn&apos;t build a good level for &quot;{generationFailure.theme}&quot;</h2>
+            <p>The picture came out without enough big, empty windows. That happens sometimes.</p>
+            <div className="generation-failed-controls">
+              <button className="generate-btn" onClick={handleGenerateLevel} disabled={loading}>
+                Try again
+              </button>
+              {savedLevels.length > 0 && (
                 <button
-                  className="generate-btn"
-                  onClick={() => {
-                    setManualSelectionMode(false);
-                    setLoading(false);
-                  }}
+                  className="generate-btn secondary-btn"
+                  onClick={() => setShowLevelsList(true)}
+                  disabled={loading}
                 >
-                  Continue with These Windows
+                  Saved levels
                 </button>
-                <p className="manual-selection-info">
-                  {levelData.windows?.length || 0} windows detected:{' '}
-                  {levelData.windows?.map((w, i) => i + 1).join(', ') || 'None'}
-                </p>
-              </div>
+              )}
             </div>
           </div>
-        ) : (
-          <GameBoard
-            backgroundUrl={levelData.background_url || FALLBACK_BACKGROUND}
-            overlayUrl={levelData.overlay_url || ''}
-            windows={levelData.windows}
-            spriteUrls={spriteUrls}
-            monstersMeta={monstersMeta}
-            boardWidth={getSafeDimension(levelData.board_width, DEFAULT_BOARD_WIDTH)}
-            boardHeight={getSafeDimension(levelData.board_height, DEFAULT_BOARD_HEIGHT)}
-            debugBounds={showDebugBounds}
-            showDownloadButton={showDebugBounds}
-            downloadFilename={`${theme || 'monster-level'}.png`}
-          />
-        )
+        </div>
+      ) : levelData ? (
+        <GameBoard
+          backgroundUrl={levelData.background_url || FALLBACK_BACKGROUND}
+          overlayUrl={levelData.overlay_url || ''}
+          windows={levelData.windows}
+          spriteUrls={spriteUrls}
+          monstersMeta={monstersMeta}
+          boardWidth={getSafeDimension(levelData.board_width, DEFAULT_BOARD_WIDTH)}
+          boardHeight={getSafeDimension(levelData.board_height, DEFAULT_BOARD_HEIGHT)}
+          debugBounds={showDebugBounds}
+          showDownloadButton={showDebugBounds}
+          downloadFilename={`${theme || 'monster-level'}.png`}
+        />
       ) : loading && spriteUrls.length > 0 ? (
         <div className="sprite-preview-screen">
           <p className="loading-title">{loadingPhase}</p>
