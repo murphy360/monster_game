@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import re
+from collections import deque
 from typing import Any
 
 import httpx
@@ -104,21 +105,72 @@ class GeminiAdapter(AIGenerator):
 
     @staticmethod
     def _strip_white_background(image_bytes: bytes, threshold: int = 240) -> bytes:
-        """Replace near-white pixels with transparency and return PNG bytes."""
+        """Make the white around a sprite transparent, trim to the sprite, and return PNG bytes.
+
+        Only near-white pixels (every channel at or above *threshold*) connected to the image's outer edge are
+        removed, by a 4-neighbour flood fill from the edge. White enclosed by the monster (eyes, teeth,
+        highlights) stays.
+        """
         img = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
-        r, g, b, a = img.split()
-        r_data = r.getdata()
-        g_data = g.getdata()
-        b_data = b.getdata()
-        new_a = [
-            0 if (rv >= threshold and gv >= threshold and bv >= threshold) else av
-            for rv, gv, bv, av in zip(r_data, g_data, b_data, a.getdata(), strict=True)
-        ]
-        a.putdata(new_a)
-        img = Image.merge("RGBA", (r, g, b, a))
+        width, height = img.size
+        pixels = img.load()
+
+        def _near_white(x: int, y: int) -> bool:
+            r, g, b, _ = pixels[x, y]
+            return r >= threshold and g >= threshold and b >= threshold
+
+        reached = bytearray(width * height)
+        queue: deque[tuple[int, int]] = deque()
+
+        def _enqueue(x: int, y: int) -> None:
+            idx = y * width + x
+            if not reached[idx] and _near_white(x, y):
+                reached[idx] = 1
+                queue.append((x, y))
+
+        for x in range(width):
+            _enqueue(x, 0)
+            _enqueue(x, height - 1)
+        for y in range(height):
+            _enqueue(0, y)
+            _enqueue(width - 1, y)
+
+        while queue:
+            x, y = queue.popleft()
+            r, g, b, _ = pixels[x, y]
+            pixels[x, y] = (r, g, b, 0)
+            if x > 0:
+                _enqueue(x - 1, y)
+            if x < width - 1:
+                _enqueue(x + 1, y)
+            if y > 0:
+                _enqueue(x, y - 1)
+            if y < height - 1:
+                _enqueue(x, y + 1)
+
+        img = GeminiAdapter._trim_to_content(img)
         buf = io.BytesIO()
         img.save(buf, format="PNG")
         return buf.getvalue()
+
+    @staticmethod
+    def _trim_to_content(image: Image.Image, padding: int = 4) -> Image.Image:
+        """Crop to the pixels with alpha above 0, grown by *padding* and kept inside the image.
+
+        An image with no visible pixel is returned unchanged.
+        """
+        bbox = image.getchannel("A").getbbox()
+        if bbox is None:
+            return image
+        left, top, right, bottom = bbox
+        return image.crop(
+            (
+                max(0, left - padding),
+                max(0, top - padding),
+                min(image.width, right + padding),
+                min(image.height, bottom + padding),
+            )
+        )
 
     @staticmethod
     def _resize_background_to_canvas(
