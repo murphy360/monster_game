@@ -30,7 +30,7 @@ The prompt asks the image model to:
 - draw a 2 px black line just inside that border;
 - use the key color nowhere else.
 
-The image is then resized to 1280x720.
+The image is requested at 16:9. It is then fitted to 1280x720: when its shape is off by more than 2%, it is cropped around its centre first. It is never stretched.
 
 ## 2) Detection
 
