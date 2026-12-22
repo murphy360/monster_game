@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import time
 from collections.abc import AsyncGenerator
 from typing import Annotated, Any
 
@@ -15,6 +14,7 @@ from pydantic import BaseModel
 
 from ..ai.base import AIGenerator
 from ..ai.dependencies import get_ai_generator
+from ..ai.level_rules import level_problems, playable_windows
 from ..ai.window_outline import outline_windows_from_image
 from ..storage import save_level
 
@@ -60,7 +60,6 @@ class GenerateLevelResponse(BaseModel):
 
 BOARD_WIDTH = 1280
 BOARD_HEIGHT = 720
-BACKGROUND_STALL_TIMEOUT_SECONDS = 20.0
 
 
 def _as_int(value: Any, default: int = 0) -> int:
@@ -116,22 +115,6 @@ def _normalize_windows(
     return normalized
 
 
-def _align_monster_descriptions(
-    descriptions: list[str],
-    window_count: int,
-) -> list[str]:
-    """Ensure exactly one description per detected window."""
-    clean = [d for d in descriptions if isinstance(d, str) and d.strip()]
-    if window_count <= 0:
-        return []
-
-    if len(clean) >= window_count:
-        return clean[:window_count]
-
-    fallback = clean[-1] if clean else "friendly cartoon monster peeking from a window"
-    return clean + [fallback] * (window_count - len(clean))
-
-
 def _fallback_monster_name(description: str, index: int) -> str:
     """Create a readable monster name when the model omits one."""
     stop_words = {
@@ -161,21 +144,10 @@ def _fallback_monster_name(description: str, index: int) -> str:
 
 def _fallback_level_config(theme: str) -> dict[str, Any]:
     """Return a deterministic level config for local testing when AI fails."""
-    windows: list[dict[str, int]] = [
-        {"id": 1, "x": 120, "y": 130, "width": 140, "height": 170},
-        {"id": 2, "x": 330, "y": 130, "width": 140, "height": 170},
-        {"id": 3, "x": 540, "y": 130, "width": 140, "height": 170},
-        {"id": 4, "x": 750, "y": 130, "width": 140, "height": 170},
-        {"id": 5, "x": 120, "y": 360, "width": 140, "height": 170},
-        {"id": 6, "x": 330, "y": 360, "width": 140, "height": 170},
-        {"id": 7, "x": 540, "y": 360, "width": 140, "height": 170},
-        {"id": 8, "x": 750, "y": 360, "width": 140, "height": 170},
-    ]
     return {
         "title": f"{theme.title()} (Local Test)",
         "window_key_color": "#A7EF46",
-        "windows": windows,
-        "monster_descriptions": ["friendly green blob monster with tiny horns" for _ in windows],
+        "monster_descriptions": ["friendly green blob monster with tiny horns" for _ in range(8)],
     }
 
 
@@ -191,6 +163,8 @@ async def generate_level(
       - ``sprite``       – one event per monster as each finishes, ``{index, url}``.
       - ``layout``       – board geometry + background/overlay URLs (background
                            was generated concurrently with sprites).
+      - ``generation_failed`` – sent instead of ``layout`` when no valid background
+                           was made: ``{attempts, problems}``. Nothing is saved.
       - ``done``         – stream complete.
     """
 
@@ -307,7 +281,7 @@ async def generate_level(
             except Exception as exc:
                 logger.warning("Background generation failed: %s", exc)
                 generation_warnings.append("Background generation failed.")
-                return {"image_url": "", "window_key_color": "#A7EF46"}
+                return {"image_url": "", "window_key_color": "#FF00FF"}
 
         bg_task: asyncio.Task[dict[str, str]] | None = None
         if request.generate_images:
@@ -337,44 +311,26 @@ async def generate_level(
                 for event_message in _drain_background_attempt_events():
                     yield event_message
 
-        # After sprites, keep streaming background attempts until background task finishes.
-        latest_background_attempt: dict[str, Any] | None = None
-        last_background_attempt_at = time.monotonic()
-
+        # After sprites, keep streaming background attempts until the background task finishes.
         if bg_task is not None:
             while not bg_task.done():
                 try:
                     payload = await asyncio.wait_for(background_attempt_queue.get(), timeout=0.25)
-                    latest_background_attempt = payload
-                    last_background_attempt_at = time.monotonic()
-                    if request.making_sausage and payload.get("url"):
-                        yield f"event: background_image\ndata: {json.dumps(payload)}\n\n"
-                    yield (
-                        "event: background_attempt\ndata: "
-                        + json.dumps(
-                            {
-                                "attempt": payload.get("attempt", 0),
-                                "max_attempts": payload.get("max_attempts", 0),
-                                "status": payload.get("status", ""),
-                            }
-                        )
-                        + "\n\n"
-                    )
                 except TimeoutError:
-                    # If we already received at least one background attempt image,
-                    # do not hang forever waiting for downstream validation steps.
-                    if (
-                        latest_background_attempt
-                        and (time.monotonic() - last_background_attempt_at)
-                        >= BACKGROUND_STALL_TIMEOUT_SECONDS
-                    ):
-                        logger.warning(
-                            "Background task stalled after attempt image for %.1fs; finalizing with last attempt",
-                            BACKGROUND_STALL_TIMEOUT_SECONDS,
-                        )
-                        bg_task.cancel()
-                        break
                     continue
+                if request.making_sausage and payload.get("url"):
+                    yield f"event: background_image\ndata: {json.dumps(payload)}\n\n"
+                yield (
+                    "event: background_attempt\ndata: "
+                    + json.dumps(
+                        {
+                            "attempt": payload.get("attempt", 0),
+                            "max_attempts": payload.get("max_attempts", 0),
+                            "status": payload.get("status", ""),
+                        }
+                    )
+                    + "\n\n"
+                )
 
             for event_message in _drain_background_attempt_events():
                 yield event_message
@@ -384,27 +340,19 @@ async def generate_level(
         cropped_background_url = ""
         background_url = ""
         overlay_url = ""
-        window_key_color = str(config.get("window_key_color") or "#A7EF46")
+        window_key_color = str(config.get("window_key_color") or "#FF00FF")
         boundary_color = ""
         candidate_key_colors: list[str] = []
         color_decision: dict[str, Any] | None = None
         windows: list[dict[str, int]] = []
+        background_valid = False
+        problems: list[str] = []
+        precomputed_outline: dict[str, Any] | None = None
 
         if bg_task is not None:
-            generated_background: dict[str, Any]
-            if bg_task.done() and not bg_task.cancelled():
-                generated_background = await bg_task
-            else:
-                # Use last streamed background attempt so we can still finalize/save a reviewable level.
-                generated_background = {
-                    "image_url": (latest_background_attempt or {}).get("url", ""),
-                    "window_key_color": (latest_background_attempt or {}).get("window_key_color", "#A7EF46"),
-                    "color_decision": (latest_background_attempt or {}).get("color_decision", {}),
-                }
-                generation_warnings.append(
-                    "Background validation timed out; finalized from latest attempt image."
-                )
-
+            generated_background: dict[str, Any] = await bg_task
+            background_valid = bool(generated_background.get("valid", True))
+            precomputed_outline = generated_background.get("outline")
             background_url = generated_background.get("image_url", "")
             original_background_url = background_url
             window_key_color = str(generated_background.get("window_key_color") or window_key_color)
@@ -419,7 +367,10 @@ async def generate_level(
 
         if background_url:
             try:
-                outlined = await outline_windows_from_image(background_url, window_key_color)
+                # The generator already ran detection on this picture; run it here only when it did not.
+                outlined = precomputed_outline
+                if not outlined:
+                    outlined = await outline_windows_from_image(background_url, window_key_color)
                 cropped_background_url = str(outlined.get("cropped_background_url") or "")
                 background_url = outlined.get("processed_background_url", background_url)
                 overlay_url = outlined.get("overlay_url", "")
@@ -442,22 +393,31 @@ async def generate_level(
                     color_decision["boundary_crop_box"] = outlined["boundary_crop_box"]
                 board_width = _as_int(outlined.get("board_width"), BOARD_WIDTH) or BOARD_WIDTH
                 board_height = _as_int(outlined.get("board_height"), BOARD_HEIGHT) or BOARD_HEIGHT
-                windows = _normalize_windows(
-                    outlined.get("windows", []),
-                    board_width,
-                    board_height,
-                )
+                playable = playable_windows(outlined.get("windows", []), board_width, board_height)
+                problems = level_problems(playable, board_width, board_height)
+                windows = _normalize_windows(playable, board_width, board_height)
             except Exception as exc:
-                logger.warning("Window outlining failed; falling back to config windows: %s", exc)
-                outlined = {}
+                logger.warning("Window outlining failed: %s", exc)
+                problems = ["Window detection failed on the picture."]
+        else:
+            problems = ["No background picture was made."]
 
-        if not windows and isinstance(color_decision, dict):
-            selected_windows = color_decision.get("selected_windows", [])
-            if isinstance(selected_windows, list) and selected_windows:
-                windows = _normalize_windows(selected_windows, board_width, board_height)
-
-        if not windows:
-            windows = _normalize_windows(config.get("windows", []), board_width, board_height)
+        if not background_valid or problems:
+            # Never save or show a level that fails the rule. Problems found by the generator explain the
+            # failure best; the route's own check covers the final picture.
+            decision_problems = (color_decision or {}).get("problems") or []
+            failed_problems = (
+                list(decision_problems) if not background_valid and decision_problems else problems
+            )
+            if not failed_problems:
+                failed_problems = ["The background did not pass the checks."]
+            failed_payload = {
+                "attempts": _as_int((color_decision or {}).get("attempt"), 0),
+                "problems": failed_problems,
+            }
+            yield f"event: generation_failed\ndata: {json.dumps(failed_payload)}\n\n"
+            yield "event: done\ndata: {}\n\n"
+            return
 
         title = config.get("title", request.theme)
         sprite_success_count = sum(1 for url in sprite_urls if url)
@@ -465,9 +425,6 @@ async def generate_level(
         if generation_warnings:
             unique_warnings = sorted(set(generation_warnings))
             warning_message = " ".join(unique_warnings)
-
-        # Check if we're using fallback/config windows instead of auto-detected ones
-        manual_selection_required = bool(background_url and not outlined.get("windows", []))
 
         # ── Step 5: emit layout so client can show the game board ────────
         layout_payload = {
@@ -485,7 +442,6 @@ async def generate_level(
             "board_height": board_height,
             "sprite_success_count": sprite_success_count,
             "generation_warning": warning_message,
-            "manual_selection_required": manual_selection_required,
         }
         yield f"event: layout\ndata: {json.dumps(layout_payload)}\n\n"
 
@@ -506,10 +462,12 @@ async def generate_level(
             board_width=board_width,
             board_height=board_height,
         )
-        try:
-            save_level(full_response.model_dump(), request.theme)
-        except Exception as exc:
-            logger.warning("Failed to save level: %s", exc)
+        # A "Making Sausage" run is a test run with one sprite: it is never saved as a playable level.
+        if not request.making_sausage:
+            try:
+                save_level(full_response.model_dump(), request.theme)
+            except Exception as exc:
+                logger.warning("Failed to save level: %s", exc)
 
         yield "event: done\ndata: {}\n\n"
 

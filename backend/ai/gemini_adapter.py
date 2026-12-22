@@ -16,12 +16,14 @@ loaded by python-dotenv). Model IDs can be overridden with
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
 import logging
 import os
 import re
+from collections import deque
 from typing import Any
 
 import httpx
@@ -31,6 +33,7 @@ from google.genai import types as genai_types
 from PIL import Image
 
 from .base import AIGenerator, BackgroundAttemptCallback, GeneratedBackground
+from .level_rules import MAX_WINDOWS, MIN_WINDOWS, level_problems, playable_windows
 from .window_outline import outline_windows_from_image
 
 load_dotenv()
@@ -47,27 +50,17 @@ class GeminiAdapter(AIGenerator):
     DEFAULT_IMAGE_MODEL = "gemini-2.5-flash-image"
     BACKGROUND_WIDTH = 1280
     BACKGROUND_HEIGHT = 720
-    BACKGROUND_MAX_RETRIES = 2
-    TARGET_WINDOW_COUNT_MIN = 6
-    TARGET_WINDOW_COUNT_MAX = 9
-    # Generous ceiling for the accept/retry check below - the prompt asks for
-    # TARGET_WINDOW_COUNT_MAX, but ornate multi-story themes (castles, etc.)
-    # can still overshoot it; only reject and retry when it's badly off.
-    MAX_ACCEPTABLE_WINDOW_COUNT = 15
-    WINDOW_KEY_COLORS = (
-        "#A7EF46",
-        "#FF00FF",
-        "#FF6A13",
-    )
+    BACKGROUND_MAX_RETRIES = 3
+    # A background whose shape is off the board's by more than this fraction is cropped, never stretched.
+    ASPECT_RATIO_CROP_TOLERANCE = 0.02
+    TARGET_WINDOW_COUNT_MIN = MIN_WINDOWS
+    TARGET_WINDOW_COUNT_MAX = MAX_WINDOWS
+    # Fuchsia is the default key color. Lime is the second choice, used from the third attempt on.
+    WINDOW_KEY_COLORS = ("#FF00FF", "#A7EF46")
     WINDOW_KEY_COLOR_LABELS = {
-        "#A7EF46": "neon lime",
         "#FF00FF": "neon fuchsia",
-        "#FF6A13": "vivid orange",
+        "#A7EF46": "neon lime",
     }
-    KEY_COLOR_TOP_WINDOW_COUNT = 5
-    KEY_COLOR_MODEL_MATCH_BONUS = 5000.0
-    KEY_COLOR_BOUNDARY_MATCH_BONUS = 12000.0
-    KEY_COLOR_ABSURD_BOX_AREA_RATIO = 0.22
 
     def __init__(self) -> None:
         api_key = os.getenv("GEMINI_API_KEY")
@@ -92,10 +85,6 @@ class GeminiAdapter(AIGenerator):
             "Return ONLY a JSON object (no markdown fences) with this exact shape:\n"
             "{\n"
             '  "title": "<level name>",\n'
-            '  "windows": [\n'
-            '    {"id": 1, "x": <int>, "y": <int>, "width": <int>, "height": <int>},\n'
-            "    ... (6-8 windows, coordinates fit a 1280x720 canvas)\n"
-            "  ],\n"
             '  "monster_names": ["<short spooky name for monster 1>", ...],\n'
             '  "monster_flavor": ["<one short punchy tagline for monster 1>", ...],\n'
             '  "monster_descriptions": ["<detailed image-generation description for monster 1>", ...]\n'
@@ -116,21 +105,72 @@ class GeminiAdapter(AIGenerator):
 
     @staticmethod
     def _strip_white_background(image_bytes: bytes, threshold: int = 240) -> bytes:
-        """Replace near-white pixels with transparency and return PNG bytes."""
+        """Make the white around a sprite transparent, trim to the sprite, and return PNG bytes.
+
+        Only near-white pixels (every channel at or above *threshold*) connected to the image's outer edge are
+        removed, by a 4-neighbour flood fill from the edge. White enclosed by the monster (eyes, teeth,
+        highlights) stays.
+        """
         img = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
-        r, g, b, a = img.split()
-        r_data = r.getdata()
-        g_data = g.getdata()
-        b_data = b.getdata()
-        new_a = [
-            0 if (rv >= threshold and gv >= threshold and bv >= threshold) else av
-            for rv, gv, bv, av in zip(r_data, g_data, b_data, a.getdata(), strict=True)
-        ]
-        a.putdata(new_a)
-        img = Image.merge("RGBA", (r, g, b, a))
+        width, height = img.size
+        pixels = img.load()
+
+        def _near_white(x: int, y: int) -> bool:
+            r, g, b, _ = pixels[x, y]
+            return r >= threshold and g >= threshold and b >= threshold
+
+        reached = bytearray(width * height)
+        queue: deque[tuple[int, int]] = deque()
+
+        def _enqueue(x: int, y: int) -> None:
+            idx = y * width + x
+            if not reached[idx] and _near_white(x, y):
+                reached[idx] = 1
+                queue.append((x, y))
+
+        for x in range(width):
+            _enqueue(x, 0)
+            _enqueue(x, height - 1)
+        for y in range(height):
+            _enqueue(0, y)
+            _enqueue(width - 1, y)
+
+        while queue:
+            x, y = queue.popleft()
+            r, g, b, _ = pixels[x, y]
+            pixels[x, y] = (r, g, b, 0)
+            if x > 0:
+                _enqueue(x - 1, y)
+            if x < width - 1:
+                _enqueue(x + 1, y)
+            if y > 0:
+                _enqueue(x, y - 1)
+            if y < height - 1:
+                _enqueue(x, y + 1)
+
+        img = GeminiAdapter._trim_to_content(img)
         buf = io.BytesIO()
         img.save(buf, format="PNG")
         return buf.getvalue()
+
+    @staticmethod
+    def _trim_to_content(image: Image.Image, padding: int = 4) -> Image.Image:
+        """Crop to the pixels with alpha above 0, grown by *padding* and kept inside the image.
+
+        An image with no visible pixel is returned unchanged.
+        """
+        bbox = image.getchannel("A").getbbox()
+        if bbox is None:
+            return image
+        left, top, right, bottom = bbox
+        return image.crop(
+            (
+                max(0, left - padding),
+                max(0, top - padding),
+                min(image.width, right + padding),
+                min(image.height, bottom + padding),
+            )
+        )
 
     @staticmethod
     def _resize_background_to_canvas(
@@ -138,8 +178,33 @@ class GeminiAdapter(AIGenerator):
         target_width: int,
         target_height: int,
     ) -> bytes:
-        """Resize generated background to an exact target pixel canvas."""
+        """Fit a generated background to an exact target pixel canvas without stretching it.
+
+        When the source's width-to-height ratio differs from the target's by more than
+        ASPECT_RATIO_CROP_TOLERANCE, the source is first cropped to the target ratio around its centre.
+        """
         img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        source_width, source_height = img.size
+        source_ratio = source_width / source_height
+        target_ratio = target_width / target_height
+        cropped = abs(source_ratio - target_ratio) / target_ratio > GeminiAdapter.ASPECT_RATIO_CROP_TOLERANCE
+        if cropped:
+            if source_ratio > target_ratio:
+                crop_width = round(source_height * target_ratio)
+                left = (source_width - crop_width) // 2
+                img = img.crop((left, 0, left + crop_width, source_height))
+            else:
+                crop_height = round(source_width / target_ratio)
+                top = (source_height - crop_height) // 2
+                img = img.crop((0, top, source_width, top + crop_height))
+        logger.info(
+            "Background raw size %dx%d, crop to %dx%d ratio %s",
+            source_width,
+            source_height,
+            target_width,
+            target_height,
+            "applied" if cropped else "not needed",
+        )
         resized = img.resize((target_width, target_height), Image.Resampling.LANCZOS)
         buf = io.BytesIO()
         resized.save(buf, format="PNG")
@@ -197,6 +262,7 @@ class GeminiAdapter(AIGenerator):
                 contents=prompt,
                 config=genai_types.GenerateContentConfig(
                     response_modalities=["IMAGE"],
+                    image_config=genai_types.ImageConfig(aspect_ratio=aspect_ratio),
                 ),
             )
             for part in response.candidates[0].content.parts:
@@ -223,147 +289,6 @@ class GeminiAdapter(AIGenerator):
         """Return a human-friendly text alias for a supported key color."""
         return cls.WINDOW_KEY_COLOR_LABELS.get(color, "key color")
 
-    @classmethod
-    def _normalize_key_color_choice(cls, value: str) -> str | None:
-        """Resolve a model-returned key color that may be hex or text label."""
-        normalized = value.strip().lower()
-        if not normalized:
-            return None
-
-        for color in cls.WINDOW_KEY_COLORS:
-            if normalized == color.lower():
-                return color
-
-        for color, label in cls.WINDOW_KEY_COLOR_LABELS.items():
-            if normalized == label.lower():
-                return color
-
-        return None
-
-    async def _choose_key_color_for_theme(self, theme: str) -> tuple[str, str]:
-        """Ask the text model to choose the best mask color from supported options."""
-        options_text = self._window_key_color_list_text()
-        prompt = (
-            "You are choosing a chroma-key mask color for a game background. "
-            f"Theme: {theme}. "
-            f"Allowed colors: {options_text}. "
-            "Choose the single color that is MOST visually distinct from the likely scene palette for this theme. "
-            "Prioritize avoiding likely dominant scene hues. "
-            'Respond with ONLY JSON: {"window_key_color": "#RRGGBB or color label"}.'
-        )
-        response = await self._client.aio.models.generate_content(
-            model=self._text_model,
-            contents=prompt,
-        )
-        parsed = self._safe_load_json(response.text or "", {})
-        model_returned_raw = str(parsed.get("window_key_color", "")).strip()
-        normalized_choice = self._normalize_key_color_choice(model_returned_raw)
-        if normalized_choice is not None:
-            return normalized_choice, normalized_choice
-        return self.WINDOW_KEY_COLORS[0], model_returned_raw
-
-    async def _select_best_key_color(
-        self,
-        image_bytes: bytes,
-        preferred_key_color: str | None = None,
-    ) -> dict[str, Any]:
-        """Pick the best key color by evaluating all supported candidates on the generated image."""
-        image_data_uri = "data:image/png;base64," + base64.b64encode(image_bytes).decode()
-        image_area = self.BACKGROUND_WIDTH * self.BACKGROUND_HEIGHT
-        best_color = self.WINDOW_KEY_COLORS[0]
-        best_count = 0
-        best_windows: list[dict[str, Any]] = []
-        best_score = float("-inf")
-        candidate_scores: list[dict[str, Any]] = []
-
-        boundary_probe = await outline_windows_from_image(
-            image_data_uri,
-            preferred_key_color or self.WINDOW_KEY_COLORS[0],
-            allow_key_fallback=False,
-        )
-        boundary_color = str(boundary_probe.get("boundary_color") or "").upper()
-
-        candidate_colors = list(self.WINDOW_KEY_COLORS)
-        if (
-            boundary_color.startswith("#")
-            and len(boundary_color) == 7
-            and boundary_color not in candidate_colors
-        ):
-            candidate_colors.append(boundary_color)
-
-        for color in candidate_colors:
-            outlined = await outline_windows_from_image(
-                image_data_uri,
-                color,
-                allow_key_fallback=False,
-                force_key_color=True,
-            )
-            windows = outlined.get("windows", [])
-            scoring_windows = outlined.get("scoring_windows", [])
-            window_count = len(scoring_windows)
-
-            window_areas = sorted(
-                (int(win.get("width", 0)) * int(win.get("height", 0)) for win in scoring_windows),
-                reverse=True,
-            )
-            top_window_areas = window_areas[: self.KEY_COLOR_TOP_WINDOW_COUNT]
-            total_area = sum(window_areas)
-            top_window_area = sum(top_window_areas)
-            largest_area = window_areas[0] if window_areas else 0
-            has_absurdly_large_box = largest_area > image_area * self.KEY_COLOR_ABSURD_BOX_AREA_RATIO
-
-            score = float(top_window_area) - float(largest_area * 0.35)
-            if window_count == 0:
-                score = -2000.0
-            elif window_count < 4 or window_count > 30:
-                score *= 0.6
-
-            if has_absurdly_large_box:
-                score = -10000.0
-
-            if (
-                preferred_key_color
-                and color == preferred_key_color
-                and window_count > 0
-                and not has_absurdly_large_box
-            ):
-                score += self.KEY_COLOR_MODEL_MATCH_BONUS
-
-            boundary_bonus_applied = False
-            if boundary_color and color == boundary_color and window_count > 0 and not has_absurdly_large_box:
-                score += self.KEY_COLOR_BOUNDARY_MATCH_BONUS
-                boundary_bonus_applied = True
-
-            candidate_scores.append(
-                {
-                    "key_color": color,
-                    "window_count": window_count,
-                    "windows": scoring_windows,
-                    "total_area": total_area,
-                    "top_window_area": top_window_area,
-                    "top_window_areas": top_window_areas,
-                    "largest_area": largest_area,
-                    "has_absurdly_large_box": has_absurdly_large_box,
-                    "boundary_bonus_applied": boundary_bonus_applied,
-                    "score": score,
-                }
-            )
-
-            if score > best_score:
-                best_score = score
-                best_color = color
-                best_count = window_count
-                best_windows = windows  # already strict-validated + padded, safe for gameplay
-
-        return {
-            "selected_key_color": best_color,
-            "selected_window_count": best_count,
-            "selected_windows": best_windows,
-            "candidate_scores": candidate_scores,
-            "candidate_key_colors": candidate_colors,
-            "boundary_color": boundary_color or None,
-        }
-
     async def generate_background(
         self,
         theme: str,
@@ -373,12 +298,13 @@ class GeminiAdapter(AIGenerator):
         try:
             last_key_color = self.WINDOW_KEY_COLORS[0]
             last_image_url = ""
+            last_outline: dict[str, Any] | None = None
             last_decision: dict[str, Any] = {
                 "supported_key_colors": list(self.WINDOW_KEY_COLORS),
                 "message": "No attempts completed",
             }
             for attempt in range(1, self.BACKGROUND_MAX_RETRIES + 1):
-                chosen_key_color, model_returned_key_color = await self._choose_key_color_for_theme(theme)
+                chosen_key_color = self.WINDOW_KEY_COLORS[0] if attempt <= 2 else self.WINDOW_KEY_COLORS[1]
                 chosen_key_color_label = self._window_key_color_label(chosen_key_color)
                 other_key_colors = [c for c in self.WINDOW_KEY_COLORS if c != chosen_key_color]
                 other_key_colors_text = ", ".join(
@@ -392,8 +318,9 @@ class GeminiAdapter(AIGenerator):
                     "in total - no more, even if the architecture style (e.g. a tall or multi-story building) would "
                     "suggest more floors or windows than that; treat any additional windows as shuttered, painted "
                     "over, or simply omitted from the facade. "
-                    f"This scene uses a chroma-key mask color of {chosen_key_color} ({chosen_key_color_label}), "
-                    "picked in advance because it is the most visually distinct color from this theme's expected palette. "
+                    "Make every window opening large: each at least one tenth of the image width and one eighth of "
+                    "the image height, with clear wall between neighbouring openings. "
+                    f"This scene uses a chroma-key mask color of {chosen_key_color} ({chosen_key_color_label}). "
                     "Use ONLY that exact color for opening interiors and for one solid outer border band. "
                     f"{chosen_key_color} is a technical chroma-key marker, like a video-production green screen - it is "
                     "NOT a material or lit surface that exists within the scene. Render it as a completely flat, "
@@ -413,44 +340,47 @@ class GeminiAdapter(AIGenerator):
                     f"Attempt variation {attempt}: emphasize clean, empty opening interiors suitable for sprite pop-outs."
                 )
                 image_bytes, _ = await self._generate_image_bytes(prompt, aspect_ratio="16:9")
-                fixed = self._resize_background_to_canvas(
+                fixed = await asyncio.to_thread(
+                    self._resize_background_to_canvas,
                     image_bytes,
                     self.BACKGROUND_WIDTH,
                     self.BACKGROUND_HEIGHT,
                 )
                 has_occupied_windows = await self._has_occupied_windows(fixed, "image/png")
-                selection = await self._select_best_key_color(
-                    fixed,
-                    preferred_key_color=(
-                        model_returned_key_color
-                        if model_returned_key_color in self.WINDOW_KEY_COLORS
-                        else None
-                    ),
-                )
-                selected_key_color = str(selection.get("selected_key_color") or self.WINDOW_KEY_COLORS[0])
-                selected_window_count = int(selection.get("selected_window_count") or 0)
-                last_key_color = selected_key_color
                 attempt_image_url = "data:image/png;base64," + base64.b64encode(fixed).decode()
+                outlined = await outline_windows_from_image(attempt_image_url, chosen_key_color)
+                selected_key_color = outlined["window_key_color"]
+                selected_window_count = len(outlined["windows"])
+                playable = playable_windows(
+                    outlined["windows"], outlined["board_width"], outlined["board_height"]
+                )
+                problems = level_problems(playable, outlined["board_width"], outlined["board_height"])
+                if has_occupied_windows:
+                    problems.append("A window already has a character in it.")
+                last_key_color = selected_key_color
+                last_outline = outlined
                 last_image_url = attempt_image_url
                 last_decision = {
                     "supported_key_colors": list(self.WINDOW_KEY_COLORS),
-                    "candidate_key_colors": selection.get(
-                        "candidate_key_colors", list(self.WINDOW_KEY_COLORS)
-                    ),
-                    "model_returned_key_color": model_returned_key_color,
-                    "model_returned_supported": model_returned_key_color in self.WINDOW_KEY_COLORS,
+                    "candidate_key_colors": outlined["candidate_key_colors"],
                     "prompt_requested_key_color": chosen_key_color,
                     "selected_key_color": selected_key_color,
                     "selected_window_count": selected_window_count,
-                    "boundary_color": selection.get("boundary_color"),
+                    "playable_window_count": len(playable),
+                    "problems": problems,
+                    "boundary_color": outlined["boundary_color"],
                     "has_occupied_windows": has_occupied_windows,
                     "attempt": attempt,
-                    "candidate_scores": selection.get("candidate_scores", []),
+                    "candidate_scores": [
+                        {
+                            "key_color": selected_key_color,
+                            "window_count": selected_window_count,
+                            "windows": outlined["windows"],
+                        }
+                    ],
                 }
 
-                is_valid_attempt = (
-                    not has_occupied_windows and 0 < selected_window_count <= self.MAX_ACCEPTABLE_WINDOW_COUNT
-                )
+                is_valid_attempt = not has_occupied_windows and not problems
 
                 if on_attempt is not None:
                     attempt_status = "success" if is_valid_attempt else "retrying"
@@ -473,28 +403,32 @@ class GeminiAdapter(AIGenerator):
                         "image_url": attempt_image_url,
                         "window_key_color": selected_key_color,
                         "color_decision": last_decision,
+                        "valid": True,
+                        "outline": outlined,
                     }
 
                 logger.warning(
                     "Background generation attempt %s/%s failed validation (occupied_windows=%s, "
-                    "selected_key=%s, selected_windows=%s, boundary_color=%s); retrying",
+                    "selected_key=%s, selected_windows=%s, boundary_color=%s, problems=%s); retrying",
                     attempt,
                     self.BACKGROUND_MAX_RETRIES,
                     has_occupied_windows,
                     selected_key_color,
                     selected_window_count,
-                    selection.get("boundary_color"),
+                    outlined["boundary_color"],
+                    problems,
                 )
 
             logger.warning(
-                "Unable to generate a background with valid windows after %s attempts; "
-                "finalizing with the last attempt's image so a background still renders",
+                "Unable to generate a background with valid windows after %s attempts",
                 self.BACKGROUND_MAX_RETRIES,
             )
             return {
                 "image_url": last_image_url,
                 "window_key_color": last_key_color,
                 "color_decision": last_decision,
+                "valid": False,
+                **({"outline": last_outline} if last_outline is not None else {}),
             }
         except Exception as exc:
             logger.warning("Strict background generation failed; returning no background: %s", exc)
@@ -505,6 +439,7 @@ class GeminiAdapter(AIGenerator):
                     "supported_key_colors": list(self.WINDOW_KEY_COLORS),
                     "message": f"Background generation failed: {exc}",
                 },
+                "valid": False,
             }
 
     async def extract_bounding_boxes(self, image_url: str) -> list[dict[str, Any]]:
@@ -563,6 +498,6 @@ class GeminiAdapter(AIGenerator):
             "vivid colours, game sprite style."
         )
         image_bytes, _ = await self._generate_image_bytes(prompt, aspect_ratio="1:1")
-        stripped = self._strip_white_background(image_bytes)
+        stripped = await asyncio.to_thread(self._strip_white_background, image_bytes)
         b64 = base64.b64encode(stripped).decode()
         return "data:image/png;base64," + b64

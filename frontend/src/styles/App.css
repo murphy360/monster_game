@@ -1460,8 +1460,8 @@ body {
   }
 }
 
-/* ── Manual Selection Screen ── */
-.manual-selection-screen {
+/* ── Generation Failed Screen ── */
+.generation-failed-screen {
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1470,53 +1470,37 @@ body {
   flex: 1;
 }
 
-.manual-selection-panel {
+.generation-failed-panel {
   background: #1a1a2e;
   border: 2px solid #e94560;
   border-radius: 12px;
   padding: 2rem;
-  max-width: 800px;
+  max-width: 640px;
   width: 100%;
+  text-align: center;
   box-shadow: 0 8px 32px rgba(0, 0, 0, 0.3);
 }
 
-.manual-selection-panel h2 {
+.generation-failed-panel h2 {
   color: #e94560;
   margin-bottom: 1rem;
   font-size: 1.4rem;
 }
 
-.manual-selection-panel p {
+.generation-failed-panel p {
   color: #d8e0fb;
   margin-bottom: 1.5rem;
   line-height: 1.5;
 }
 
-.manual-selection-preview {
-  border-radius: 8px;
-  overflow: hidden;
-  background: #0d0d1a;
-  border: 1px solid #333;
-  margin-bottom: 1.5rem;
-}
-
-.manual-selection-preview img {
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
-  display: block;
-}
-
-.manual-selection-controls {
+.generation-failed-controls {
   display: flex;
-  flex-direction: column;
+  flex-wrap: wrap;
   gap: 1rem;
-  align-items: center;
+  justify-content: center;
 }
 
-.manual-selection-info {
-  font-size: 0.9rem;
-  color: #aeb7d6;
-  text-align: center;
-  margin: 0;
+.generation-failed-controls .generate-btn {
+  min-width: 10rem;
+  min-height: 3rem;
 }

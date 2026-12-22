@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import colorsys
 import io
 import logging
 from collections import deque
 from collections.abc import Callable
+from functools import lru_cache
 from typing import Any
 
 import httpx
@@ -14,14 +17,15 @@ from PIL import Image
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_KEY_COLOR = (167, 239, 70)
-KEY_COLOR_CANDIDATES = (
-    (167, 239, 70),
-    (255, 0, 255),
-    (255, 106, 19),
-)
+DEFAULT_KEY_COLOR = (255, 0, 255)
+KEY_COLOR_CANDIDATES = ((255, 0, 255), (167, 239, 70))
 KEY_COLOR_TOLERANCE = 30
-KEY_COLOR_DISTANCE_MAX = 140
+# One matching rule for every key color: a pixel matches when it is within KEY_COLOR_TOLERANCE of the key color
+# on every channel, or when its hue is close to the key color's hue and it is saturated and bright enough. These
+# three numbers are starting values.
+KEY_HUE_TOLERANCE_DEGREES = 12
+KEY_MIN_SATURATION = 0.6
+KEY_MIN_VALUE = 0.7
 MIN_COMPONENT_AREA = 500
 # A real window can be legitimately narrow - e.g. a tall, slender arch in a
 # damaged/eroded section of architecture that's naturally thinner than the
@@ -90,41 +94,38 @@ def _parse_key_color(key_color: str | tuple[int, int, int] | list[int] | None) -
     return tuple(max(0, min(int(channel), 255)) for channel in key_color)
 
 
-def _is_key_color(r: int, g: int, b: int, key_color: tuple[int, int, int]) -> bool:
-    """Return True when a pixel matches key color while rejecting lookalike scene colors.
+@lru_cache(maxsize=32)
+def _key_hue(key_color: tuple[int, int, int]) -> float:
+    """Return the hue of a key color, from 0 to 1."""
+    kr, kg, kb = key_color
+    return colorsys.rgb_to_hsv(kr / 255, kg / 255, kb / 255)[0]
 
-    We combine broad RGB-distance with key-specific dominance checks so that
-    olive/pastel greens (or similar lookalikes for other keys) do not get
-    treated as chroma mask pixels.
+
+def _is_key_color(r: int, g: int, b: int, key_color: tuple[int, int, int]) -> bool:
+    """Return True when a pixel matches the key color. The same rule is used for every key color.
+
+    A pixel matches when each channel is within KEY_COLOR_TOLERANCE of the key color, or when its hue is within
+    KEY_HUE_TOLERANCE_DEGREES of the key color's hue and its saturation and value are at least KEY_MIN_SATURATION
+    and KEY_MIN_VALUE. The hue path accepts a painted key color that drifted in brightness; the saturation and
+    value floors reject dull scene colors of a similar hue (grass, wood, skin, purple shadows).
     """
     kr, kg, kb = key_color
-    dr = abs(r - kr)
-    dg = abs(g - kg)
-    db = abs(b - kb)
-
-    # Fast path for near-exact matches.
-    if dr <= KEY_COLOR_TOLERANCE and dg <= KEY_COLOR_TOLERANCE and db <= KEY_COLOR_TOLERANCE:
+    if (
+        abs(r - kr) <= KEY_COLOR_TOLERANCE
+        and abs(g - kg) <= KEY_COLOR_TOLERANCE
+        and abs(b - kb) <= KEY_COLOR_TOLERANCE
+    ):
         return True
 
-    # Broad distance gate allows anti-aliased/compressed key areas.
-    if (dr * dr + dg * dg + db * db) > (KEY_COLOR_DISTANCE_MAX * KEY_COLOR_DISTANCE_MAX):
+    # Cheap integer checks first: most scene pixels fail the value or saturation floor.
+    brightest = max(r, g, b)
+    if brightest < KEY_MIN_VALUE * 255 or (brightest - min(r, g, b)) < KEY_MIN_SATURATION * brightest:
         return False
-
-    # Key-specific dominance rules to reject scene colors that are merely similar.
-    if key_color in ((167, 239, 70), (0, 255, 0)):
-        # True key green should strongly dominate red/blue channels.
-        return g >= 120 and (g - r) >= 35 and (g - b) >= 35
-
-    if key_color == (255, 0, 255):
-        # Key fuchsia (#FF00FF) should have very strong red/blue and low green.
-        return r >= 170 and b >= 170 and g <= 85 and abs(r - b) <= 55
-
-    if key_color == (255, 106, 19):
-        # Key orange needs high red, moderate green, and clearly low blue.
-        return r >= 140 and g >= 55 and g <= 200 and b <= 110 and (r - g) >= 20 and (g - b) >= 15
-
-    # Fallback for unexpected custom colors.
-    return dr <= KEY_COLOR_TOLERANCE and dg <= KEY_COLOR_TOLERANCE and db <= KEY_COLOR_TOLERANCE
+    hue, _, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
+    key_hue = _key_hue(key_color)
+    hue_difference = abs(hue - key_hue) * 360
+    hue_difference = min(hue_difference, 360 - hue_difference)
+    return hue_difference <= KEY_HUE_TOLERANCE_DEGREES
 
 
 async def _decode_image_url(image_url: str) -> tuple[bytes, str]:
@@ -717,25 +718,6 @@ def _accepted_padded_windows(
     ]
 
 
-def _score_windows(windows: list[dict[str, int]], width: int, height: int) -> float:
-    """Heuristic score for picking the most plausible key-color interpretation."""
-    if not windows:
-        return 0.0
-
-    image_area = width * height
-    total_area = sum(win["width"] * win["height"] for win in windows)
-    largest_area = max(win["width"] * win["height"] for win in windows)
-    window_count = len(windows)
-
-    if largest_area > image_area * 0.45:
-        return 0.0
-    if total_area < MIN_COMPONENT_AREA * 2:
-        return 0.0
-
-    count_factor = 1.0 if 4 <= window_count <= 30 else 0.55
-    return total_area * count_factor - largest_area * 0.25
-
-
 def _build_masks_for_key(
     pixels: list[tuple[int, int, int, int]],
     width: int,
@@ -763,50 +745,83 @@ def _build_masks_for_key(
     return mask, windows
 
 
+def _measure_painted_color(
+    pixels: list[tuple[int, int, int, int]], mask: bytearray
+) -> tuple[int, int, int] | None:
+    """Return the color actually painted where *mask* is set, or None when too few pixels are set."""
+    samples = [pixels[idx][:3] for idx, is_set in enumerate(mask) if is_set]
+    if len(samples) < MIN_COMPONENT_AREA:
+        return None
+    return _dominant_bucket_color(samples)
+
+
+def _window_shape_mask(mask: bytearray, windows: list[dict[str, int]], width: int) -> bytearray:
+    """Return the pixels of *mask* that lie inside windows passing the shape check.
+
+    The painted color is measured only inside real windows, so stray scene pixels that happen to match the
+    requested color (haze, a shadow) do not outvote the windows themselves.
+    """
+    shape_mask = bytearray(len(mask))
+    for win in _to_scoring_windows(windows, mask, width, require_strict_uniformity=False):
+        for y in range(win["y"], win["y"] + win["height"]):
+            row = y * width
+            for x in range(win["x"], win["x"] + win["width"]):
+                if mask[row + x]:
+                    shape_mask[row + x] = 1
+    return shape_mask
+
+
 async def outline_windows_from_image(
     image_url: str,
     key_color: str | tuple[int, int, int] | list[int] | None = None,
-    allow_key_fallback: bool = True,
+    force_key_color: bool = False,
+) -> dict[str, Any]:
+    """Decode *image_url* and run ``outline_windows_from_bytes`` in a worker thread.
+
+    Detection is pure-Python work over every pixel and takes seconds. Running it in a thread keeps the event
+    loop free to stream progress, finish sprites and answer health checks.
+    """
+    image_bytes, _ = await _decode_image_url(image_url)
+    return await asyncio.to_thread(outline_windows_from_bytes, image_bytes, key_color, force_key_color)
+
+
+def outline_windows_from_bytes(
+    image_bytes: bytes,
+    key_color: str | tuple[int, int, int] | list[int] | None = None,
     force_key_color: bool = False,
 ) -> dict[str, Any]:
     """Build deterministic window boxes and visualization layers from chroma-key windows.
 
-    By default, when the image has a detectable uniform border band, that
-    band's color is trusted over *key_color* - it's more authoritative than a
-    caller-supplied guess, since it's read directly from what the image
-    actually contains. Pass *force_key_color=True* to disable that and detect
-    using exactly *key_color*: this matters when a caller is deliberately
-    comparing several specific candidate colors against each other (see
-    GeminiAdapter._select_best_key_color), where silently substituting the
-    same boundary color for every candidate would make them indistinguishable.
+    The key color is resolved in this order:
+
+    1. *force_key_color=True*: exactly *key_color*.
+    2. A border band was found: the border's measured color.
+    3. Otherwise: the color painted in the windows, measured from pixels that match *key_color*. When too few
+       pixels match, *key_color* itself.
+
+    Every color is matched by the one rule in ``_is_key_color``.
     """
-    image_bytes, _ = await _decode_image_url(image_url)
     source_image = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
     boundary_color = _estimate_boundary_color(source_image)
     base, crop_box, crop_applied = _crop_boundary(source_image, boundary_color)
     cropped_background_url = _encode_png_data_uri(base)
 
     width, height = base.size
-    pixels = list(base.getdata())
+    pixels = list(base.get_flattened_data())
     requested_key_color = _parse_key_color(key_color)
     if force_key_color:
         resolved_key_color = requested_key_color
+        mask, windows = _build_masks_for_key(pixels, width, height, resolved_key_color)
+    elif boundary_color is not None:
+        resolved_key_color = boundary_color
+        mask, windows = _build_masks_for_key(pixels, width, height, resolved_key_color)
     else:
-        resolved_key_color = boundary_color if boundary_color is not None else requested_key_color
-
-    candidate_colors: list[tuple[int, int, int]] = [resolved_key_color]
-    if requested_key_color not in candidate_colors:
-        candidate_colors.append(requested_key_color)
-    for candidate in KEY_COLOR_CANDIDATES:
-        if candidate not in candidate_colors:
-            candidate_colors.append(candidate)
-
-    mask, windows = _build_masks_for_key(
-        pixels,
-        width,
-        height,
-        resolved_key_color,
-    )
+        resolved_key_color = requested_key_color
+        mask, windows = _build_masks_for_key(pixels, width, height, requested_key_color)
+        painted_color = _measure_painted_color(pixels, _window_shape_mask(mask, windows, width))
+        if painted_color is not None:
+            resolved_key_color = painted_color
+            mask, windows = _build_masks_for_key(pixels, width, height, resolved_key_color)
 
     scoring_windows = _to_scoring_windows(
         windows,
@@ -815,32 +830,6 @@ async def outline_windows_from_image(
         pixels,
         resolved_key_color,
     )
-    best_score = _score_windows(scoring_windows, width, height)
-    if allow_key_fallback and best_score <= 0.0:
-        for candidate in candidate_colors:
-            if candidate == resolved_key_color:
-                continue
-
-            candidate_mask, candidate_windows = _build_masks_for_key(
-                pixels,
-                width,
-                height,
-                candidate,
-            )
-            candidate_scoring = _to_scoring_windows(
-                candidate_windows,
-                candidate_mask,
-                width,
-                pixels,
-                candidate,
-            )
-            candidate_score = _score_windows(candidate_scoring, width, height)
-            if candidate_score > best_score:
-                resolved_key_color = candidate
-                mask = candidate_mask
-                windows = candidate_windows
-                scoring_windows = candidate_scoring
-                best_score = candidate_score
 
     # Two different bars matter from here on, using two different signals:
     # - accepted_windows (passed fill-ratio AND strict color-uniformity, in
@@ -900,5 +889,5 @@ async def outline_windows_from_image(
         "boundary_color": _key_color_hex(boundary_color) if boundary_color is not None else None,
         "boundary_crop_applied": crop_applied,
         "boundary_crop_box": crop_box,
-        "candidate_key_colors": [_key_color_hex(color) for color in candidate_colors],
+        "candidate_key_colors": [_key_color_hex(resolved_key_color)],
     }

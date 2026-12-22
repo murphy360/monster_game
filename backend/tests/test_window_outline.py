@@ -14,10 +14,11 @@ docstrings for _to_scoring_windows).
 import asyncio
 import base64
 import io
+import time
 
 from PIL import Image
 
-from backend.ai.window_outline import WINDOW_DARK_FILL, outline_windows_from_image
+from backend.ai.window_outline import WINDOW_DARK_FILL, _is_key_color, outline_windows_from_image
 
 SCENE_COLOR = (40, 60, 90)
 KEY_COLOR = (167, 239, 70)
@@ -92,7 +93,7 @@ def _decode_pixel(data_uri: str, x: int, y: int) -> tuple[int, int, int, int]:
 def test_stray_color_drifted_patch_is_not_treated_as_a_window() -> None:
     data_uri = _build_test_image_data_uri()
 
-    result = asyncio.run(outline_windows_from_image(data_uri, key_color="#A7EF46", allow_key_fallback=False))
+    result = asyncio.run(outline_windows_from_image(data_uri, key_color="#A7EF46"))
 
     windows = result["windows"]
     assert len(windows) == 1
@@ -128,7 +129,7 @@ def test_window_that_fails_strict_color_check_is_masked_but_not_returned() -> No
     blending into the background."""
     data_uri = _build_test_image_data_uri()
 
-    result = asyncio.run(outline_windows_from_image(data_uri, key_color="#A7EF46", allow_key_fallback=False))
+    result = asyncio.run(outline_windows_from_image(data_uri, key_color="#A7EF46"))
 
     ix0, iy0, ix1, iy1 = IMPRECISE_WINDOW_BOX
     imprecise_center = ((ix0 + ix1) // 2, (iy0 + iy1) // 2)
@@ -171,23 +172,14 @@ def _build_bordered_image_data_uri() -> str:
 
 
 def test_candidate_scoring_must_use_the_requested_color_not_the_boundary_color() -> None:
-    """Regression test: outline_windows_from_image() silently replaced whatever
-    key_color was requested with the image's auto-detected border-band color,
-    so every candidate in GeminiAdapter._select_best_key_color's comparison
-    loop collapsed to testing the same (border) color - candidates never
-    actually differed, no matter which color was requested."""
+    """force_key_color=True detects with exactly the requested color. Without it, a detected border's color wins
+    over the requested color."""
     data_uri = _build_bordered_image_data_uri()
 
-    forced = asyncio.run(
-        outline_windows_from_image(
-            data_uri, key_color="#FF00FF", allow_key_fallback=False, force_key_color=True
-        )
-    )
+    forced = asyncio.run(outline_windows_from_image(data_uri, key_color="#FF00FF", force_key_color=True))
     assert len(forced["windows"]) == 1
 
-    not_forced = asyncio.run(
-        outline_windows_from_image(data_uri, key_color="#FF00FF", allow_key_fallback=False)
-    )
+    not_forced = asyncio.run(outline_windows_from_image(data_uri, key_color="#FF00FF"))
     assert not_forced["window_key_color"] == "#A7EF46"
     assert len(not_forced["windows"]) == 0
 
@@ -326,7 +318,7 @@ def test_mask_follows_a_non_rectangular_window_shape_instead_of_its_bounding_box
     window frame instead of a window that fits its frame."""
     data_uri = _build_arched_window_image_data_uri()
 
-    result = asyncio.run(outline_windows_from_image(data_uri, key_color="#A7EF46", allow_key_fallback=False))
+    result = asyncio.run(outline_windows_from_image(data_uri, key_color="#A7EF46"))
     assert len(result["windows"]) == 1
 
     x0, y0, x1, y1 = ARCHED_WINDOW_BOX
@@ -352,7 +344,7 @@ def test_narrow_window_is_still_detected() -> None:
     it ever reaches the shape/color checks."""
     data_uri = _build_narrow_window_image_data_uri()
 
-    result = asyncio.run(outline_windows_from_image(data_uri, key_color="#A7EF46", allow_key_fallback=False))
+    result = asyncio.run(outline_windows_from_image(data_uri, key_color="#A7EF46"))
     assert len(result["windows"]) == 1
 
     x0, y0, x1, y1 = NARROW_WINDOW_BOX
@@ -372,7 +364,7 @@ def test_real_arched_window_with_natural_corner_loss_is_still_interactive() -> N
     window list."""
     data_uri = _build_semicircular_arch_window_image_data_uri()
 
-    result = asyncio.run(outline_windows_from_image(data_uri, key_color="#A7EF46", allow_key_fallback=False))
+    result = asyncio.run(outline_windows_from_image(data_uri, key_color="#A7EF46"))
 
     assert len(result["windows"]) == 1
     x0, y0, x1, y1 = ARCH_WINDOW_BOX
@@ -594,3 +586,110 @@ def test_scene_without_a_border_is_not_cropped() -> None:
     assert result["boundary_crop_applied"] is False
     assert (result["board_width"], result["board_height"]) == A1_SIZE
     assert len(result["windows"]) == 8
+
+
+FUCHSIA = (255, 0, 255)
+LIME = (167, 239, 70)
+
+
+def test_one_rule_rejects_lookalike_scene_colors() -> None:
+    """Scene colors that merely resemble a key color are not key color: grass is not lime, purple is not
+    fuchsia, and wood browns and skin tones match neither key color."""
+    assert not _is_key_color(100, 200, 60, LIME)
+    assert not _is_key_color(128, 0, 128, FUCHSIA)
+    for color in ((180, 110, 60), (200, 120, 70), (160, 90, 40), (230, 150, 90)):
+        for key in (FUCHSIA, LIME):
+            assert not _is_key_color(*color, key), (color, key)
+
+
+def test_one_rule_accepts_the_painted_key_color() -> None:
+    """The exact key color matches, and so does the key color shifted by 25 on every channel."""
+    for key in (FUCHSIA, LIME):
+        assert _is_key_color(*key, key)
+        for shift in (-25, 25):
+            shifted = tuple(max(0, min(255, channel + shift)) for channel in key)
+            assert _is_key_color(*shifted, key), (shifted, key)
+
+
+def _build_eight_window_scene(
+    window_color: tuple[int, int, int], border_color: tuple[int, int, int] | None
+) -> str:
+    """A 1280x720 scene with eight 120x150 windows in *window_color*, each with a 2 px black outline, and an
+    optional 12 px border band in *border_color* with a 2 px black line inside it."""
+    width, height = A1_SIZE
+    image = Image.new("RGB", A1_SIZE, (120, 170, 220))
+    pixels = image.load()
+
+    if border_color is not None:
+        for y in range(height):
+            for x in range(width):
+                edge = min(x, y, width - 1 - x, height - 1 - y)
+                if edge < A1_BORDER:
+                    pixels[x, y] = border_color
+                elif edge < A1_BORDER + A1_OUTLINE:
+                    pixels[x, y] = (0, 0, 0)
+
+    for x0, y0, x1, y1 in _a1_window_boxes():
+        for y in range(y0 - 2, y1 + 2):
+            for x in range(x0 - 2, x1 + 2):
+                pixels[x, y] = (0, 0, 0)
+        for y in range(y0, y1):
+            for x in range(x0, x1):
+                pixels[x, y] = window_color
+
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
+
+
+def test_off_hex_windows_without_a_border_are_found() -> None:
+    """With no border to measure, the color painted in the windows is measured, so windows painted 25 off the
+    requested hex are still found."""
+    data_uri = _build_eight_window_scene((190, 215, 95), border_color=None)
+
+    result = asyncio.run(outline_windows_from_image(data_uri, key_color="#A7EF46"))
+
+    assert result["boundary_color"] is None
+    assert len(result["windows"]) == 8
+
+
+def test_measured_border_color_gives_the_same_windows_as_the_exact_color() -> None:
+    """A scene painted in exact fuchsia and the same scene painted a little off fuchsia give the same windows."""
+    exact_color = FUCHSIA
+    off_color = (235, 20, 230)
+    exact = asyncio.run(
+        outline_windows_from_image(_build_eight_window_scene(exact_color, exact_color), key_color="#FF00FF")
+    )
+    off = asyncio.run(
+        outline_windows_from_image(_build_eight_window_scene(off_color, off_color), key_color="#FF00FF")
+    )
+
+    assert exact["boundary_color"] is not None
+    assert off["boundary_color"] is not None
+    assert len(exact["windows"]) == 8
+
+    def _boxes(result: dict) -> list[tuple[int, int, int, int]]:
+        return sorted((win["x"], win["y"], win["width"], win["height"]) for win in result["windows"])
+
+    assert _boxes(exact) == _boxes(off)
+
+
+def test_event_loop_stays_responsive_during_detection() -> None:
+    """Detection runs in a worker thread: the event loop keeps ticking while a 1280x720 image is outlined."""
+    data_uri = _build_eight_window_scene(FUCHSIA, FUCHSIA)
+
+    async def _run() -> list[float]:
+        ticks: list[float] = [time.monotonic()]
+        detection = asyncio.create_task(outline_windows_from_image(data_uri, key_color="#FF00FF"))
+        while not detection.done():
+            await asyncio.sleep(0.05)
+            ticks.append(time.monotonic())
+        result = await detection
+        assert len(result["windows"]) == 8
+        return ticks
+
+    ticks = asyncio.run(_run())
+
+    gaps = [later - earlier for earlier, later in zip(ticks, ticks[1:], strict=False)]
+    assert len(ticks) > 2
+    assert max(gaps) <= 0.5, max(gaps)

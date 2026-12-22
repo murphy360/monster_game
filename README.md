@@ -82,6 +82,7 @@ To wipe everything under `data/` instead of only saved levels:
 - For code changes, rebuild with `docker compose --env-file backend/.env up --build`.
 - Backend model defaults are `gemini-2.5-flash` (text/vision) and `gemini-2.5-flash-image` (image generation).
 - Window boundary recognition flow is documented in [docs/window-outlining-process.md](docs/window-outlining-process.md).
+- Sprites are generated on white. The white around the monster is removed (white inside it, such as eyes and teeth, stays) and the sprite is trimmed to the monster.
 
 ## Development
 

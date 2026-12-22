@@ -16,6 +16,10 @@ class GeneratedBackground(TypedDict):
     image_url: str
     window_key_color: str
     color_decision: NotRequired[dict[str, Any]]
+    # True only when the background passed every check (see ``level_rules``). False after the last failed attempt.
+    valid: NotRequired[bool]
+    # The detector result for the returned attempt, so the caller does not run detection again.
+    outline: NotRequired[dict[str, Any]]
 
 
 BackgroundAttemptCallback = Callable[[dict[str, Any]], Awaitable[None]]
@@ -26,7 +30,9 @@ class AIGenerator(ABC):
 
     @abstractmethod
     async def generate_level_config(self, theme: str) -> dict[str, Any]:
-        """Generate a level configuration including window layout metadata.
+        """Generate a level configuration: title and monsters.
+
+        Window positions are never taken from here; they are detected in the background image.
 
         Args:
             theme: A text description of the level theme (e.g. "haunted house").
@@ -34,8 +40,6 @@ class AIGenerator(ABC):
         Returns:
             A dict containing at minimum:
               - ``title`` (str): Display name for the level.
-              - ``windows`` (list[dict]): List of window objects, each with
-                ``id``, ``x``, ``y``, ``width``, and ``height`` fields.
               - ``monster_descriptions`` (list[str]): Text descriptions for
                 sprites to generate, one per window.
         """
