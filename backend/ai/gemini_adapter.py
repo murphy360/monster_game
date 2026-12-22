@@ -50,6 +50,8 @@ class GeminiAdapter(AIGenerator):
     BACKGROUND_WIDTH = 1280
     BACKGROUND_HEIGHT = 720
     BACKGROUND_MAX_RETRIES = 3
+    # A background whose shape is off the board's by more than this fraction is cropped, never stretched.
+    ASPECT_RATIO_CROP_TOLERANCE = 0.02
     TARGET_WINDOW_COUNT_MIN = MIN_WINDOWS
     TARGET_WINDOW_COUNT_MAX = MAX_WINDOWS
     # Fuchsia is the default key color. Lime is the second choice, used from the third attempt on.
@@ -124,8 +126,33 @@ class GeminiAdapter(AIGenerator):
         target_width: int,
         target_height: int,
     ) -> bytes:
-        """Resize generated background to an exact target pixel canvas."""
+        """Fit a generated background to an exact target pixel canvas without stretching it.
+
+        When the source's width-to-height ratio differs from the target's by more than
+        ASPECT_RATIO_CROP_TOLERANCE, the source is first cropped to the target ratio around its centre.
+        """
         img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        source_width, source_height = img.size
+        source_ratio = source_width / source_height
+        target_ratio = target_width / target_height
+        cropped = abs(source_ratio - target_ratio) / target_ratio > GeminiAdapter.ASPECT_RATIO_CROP_TOLERANCE
+        if cropped:
+            if source_ratio > target_ratio:
+                crop_width = round(source_height * target_ratio)
+                left = (source_width - crop_width) // 2
+                img = img.crop((left, 0, left + crop_width, source_height))
+            else:
+                crop_height = round(source_width / target_ratio)
+                top = (source_height - crop_height) // 2
+                img = img.crop((0, top, source_width, top + crop_height))
+        logger.info(
+            "Background raw size %dx%d, crop to %dx%d ratio %s",
+            source_width,
+            source_height,
+            target_width,
+            target_height,
+            "applied" if cropped else "not needed",
+        )
         resized = img.resize((target_width, target_height), Image.Resampling.LANCZOS)
         buf = io.BytesIO()
         resized.save(buf, format="PNG")
@@ -183,6 +210,7 @@ class GeminiAdapter(AIGenerator):
                 contents=prompt,
                 config=genai_types.GenerateContentConfig(
                     response_modalities=["IMAGE"],
+                    image_config=genai_types.ImageConfig(aspect_ratio=aspect_ratio),
                 ),
             )
             for part in response.candidates[0].content.parts:
