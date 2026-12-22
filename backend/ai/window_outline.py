@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import base64
 import io
+import logging
 from collections import deque
+from collections.abc import Callable
 from typing import Any
 
 import httpx
 from PIL import Image
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_KEY_COLOR = (167, 239, 70)
 KEY_COLOR_CANDIDATES = (
@@ -63,6 +67,10 @@ BOUNDARY_MAX_CROP_RATIO = 0.18
 BOUNDARY_CENTER_SAMPLE_FRACTION = 0.2
 BOUNDARY_EDGE_MATCH_RATIO_MIN = 0.6
 BOUNDARY_NEAR_BLACK_THRESHOLD = 40
+# The painted outline just inside the border band is about 2 px; a few more allow for anti-aliasing. Near-black
+# pixels count toward the crop only for this many pixels, and only after the border band itself: a dark scene
+# (night sky) must never be read as border.
+BOUNDARY_OUTLINE_MAX_PIXELS = 6
 
 
 def _parse_key_color(key_color: str | tuple[int, int, int] | list[int] | None) -> tuple[int, int, int]:
@@ -294,21 +302,18 @@ def _estimate_boundary_color(image: Image.Image) -> tuple[int, int, int] | None:
     ):
         candidates.append(vertical_candidate)
 
+    # The border is painted in a key color by design. A uniform edge in any other color (a plain sky, a wall) is
+    # scene, not border: cropping it would eat the scene and mistake its color for the key.
+    candidates = [
+        candidate
+        for candidate in candidates
+        if any(_is_key_color(*candidate, key) for key in KEY_COLOR_CANDIDATES)
+    ]
     if not candidates:
         return None
 
     non_black_candidates = [candidate for candidate in candidates if not _is_near_black(candidate)]
     return non_black_candidates[0] if non_black_candidates else candidates[0]
-
-
-def _is_border_or_outline(rgb: tuple[int, int, int], boundary_color: tuple[int, int, int]) -> bool:
-    """True for a pixel that's either the border color band or the black outline just inside it.
-
-    The crop needs to remove both together - stopping at the border/outline
-    transition (as a plain border-color match would) leaves the 2px black
-    outline sitting at the new image edge as if it were scene content.
-    """
-    return _is_color_match(rgb, boundary_color) or _is_near_black(rgb)
 
 
 def _median_depth(depths: list[int]) -> int:
@@ -321,7 +326,7 @@ def _measure_boundary_thickness(
     image: Image.Image,
     boundary_color: tuple[int, int, int],
 ) -> tuple[int, int, int, int]:
-    """Measure how many border-or-outline pixels deep each edge runs.
+    """Measure how many border-then-outline pixels deep each edge runs.
 
     Depth is measured independently per column (for top/bottom) or per row
     (for left/right), then reduced to the edge's thickness via the median
@@ -340,41 +345,38 @@ def _measure_boundary_thickness(
     max_scan_x = max(1, int(width * BOUNDARY_MAX_CROP_RATIO))
     max_scan_y = max(1, int(height * BOUNDARY_MAX_CROP_RATIO))
 
+    def _depth(pixel_at: Callable[[int], tuple[int, int, int]], length: int) -> int:
+        """Border pixels from the edge inward, then at most a few outline pixels after them.
+
+        Phase 1 counts pixels of the border color. Phase 2, only once phase 1 has counted something, counts up to
+        BOUNDARY_OUTLINE_MAX_PIXELS near-black pixels: the painted outline. A line that starts dark has no border.
+        Pixels are read one at a time, so a line stops being read where its border ends.
+        """
+        border = 0
+        while border < length and _is_color_match(pixel_at(border), boundary_color):
+            border += 1
+        if border == 0:
+            return 0
+        outline = 0
+        while (
+            outline < BOUNDARY_OUTLINE_MAX_PIXELS
+            and border + outline < length
+            and _is_near_black(pixel_at(border + outline))
+        ):
+            outline += 1
+        return border + outline
+
     def _depth_from_top(x: int) -> int:
-        depth = 0
-        for y in range(max_scan_y):
-            if _is_border_or_outline(pixels[x, y][:3], boundary_color):
-                depth += 1
-            else:
-                break
-        return depth
+        return _depth(lambda i: pixels[x, i][:3], max_scan_y)
 
     def _depth_from_bottom(x: int) -> int:
-        depth = 0
-        for y in range(max_scan_y):
-            if _is_border_or_outline(pixels[x, height - 1 - y][:3], boundary_color):
-                depth += 1
-            else:
-                break
-        return depth
+        return _depth(lambda i: pixels[x, height - 1 - i][:3], max_scan_y)
 
     def _depth_from_left(y: int) -> int:
-        depth = 0
-        for x in range(max_scan_x):
-            if _is_border_or_outline(pixels[x, y][:3], boundary_color):
-                depth += 1
-            else:
-                break
-        return depth
+        return _depth(lambda i: pixels[i, y][:3], max_scan_x)
 
     def _depth_from_right(y: int) -> int:
-        depth = 0
-        for x in range(max_scan_x):
-            if _is_border_or_outline(pixels[width - 1 - x, y][:3], boundary_color):
-                depth += 1
-            else:
-                break
-        return depth
+        return _depth(lambda i: pixels[width - 1 - i, y][:3], max_scan_x)
 
     top = _median_depth([_depth_from_top(x) for x in range(width)])
     bottom = _median_depth([_depth_from_bottom(x) for x in range(width)])
@@ -754,9 +756,6 @@ def _build_masks_for_key(
             mask[idx] = 1
             match_count += 1
 
-    import logging
-
-    logger = logging.getLogger(__name__)
     logger.info(f"Color {key_color} matched {match_count} pixels (tolerance={KEY_COLOR_TOLERANCE})")
 
     windows = _connected_components(mask, width, height)
