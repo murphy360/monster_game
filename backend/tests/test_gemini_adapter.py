@@ -61,3 +61,44 @@ def test_gemini_image_request_carries_the_aspect_ratio(monkeypatch) -> None:
 
     assert (image_bytes, mime) == (b"image", "image/png")
     assert recorded["config"].image_config.aspect_ratio == "16:9"
+
+
+def _sprite_source() -> bytes:
+    """A 200x200 white image with a green circle of radius 60 at the centre and a white 10x10 square inside it."""
+    image = Image.new("RGB", (200, 200), (255, 255, 255))
+    draw = ImageDraw.Draw(image)
+    draw.ellipse((40, 40, 159, 159), fill=(40, 180, 60))
+    draw.rectangle((95, 95, 104, 104), fill=(255, 255, 255))
+    return _png(image)
+
+
+def _strip(image_bytes: bytes) -> Image.Image:
+    return Image.open(io.BytesIO(GeminiAdapter._strip_white_background(image_bytes))).convert("RGBA")
+
+
+def test_enclosed_white_is_kept() -> None:
+    output = _strip(_sprite_source())
+
+    # The circle spans 40..159, so after trimming with 4 px padding the square's centre (100, 100) moves by 36.
+    assert output.getpixel((100 - 36, 100 - 36))[3] == 255
+
+
+def test_outer_white_is_removed() -> None:
+    output = _strip(_sprite_source())
+
+    assert output.getpixel((0, 0))[3] == 0
+
+
+def test_sprite_is_trimmed_to_its_content() -> None:
+    output = _strip(_sprite_source())
+
+    assert abs(output.width - 128) <= 2, output.size
+    assert abs(output.height - 128) <= 2, output.size
+
+
+def test_blank_sprite_is_returned_without_error() -> None:
+    blank = _png(Image.new("RGB", (64, 64), (255, 255, 255)))
+
+    output = _strip(blank)
+
+    assert output.size == (64, 64)
