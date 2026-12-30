@@ -1,11 +1,13 @@
 import React, { useState, useCallback, useEffect, useRef, useMemo } from 'react';
 import WindowNode from './WindowNode.jsx';
+import { isMuted, playHit, playMiss, setMuted } from '../game/sound.js';
 
 const ROUND_DURATION_SECONDS = 60;
 const VISIBLE_DURATION_MS = 4000;
 const SPAWN_DELAY_MIN_MS = 160;
 const SPAWN_DELAY_MAX_MS = 1800;
 const MISS_MARKER_MS = 500;
+const HIT_MARKER_MS = 400;
 
 /**
  * GameBoard renders the background image and overlays WindowNode components
@@ -43,12 +45,15 @@ export default function GameBoard({
   const [smashCounts, setSmashCounts] = useState({});
   const [activeSpawns, setActiveSpawns] = useState({});
   const [missMarkers, setMissMarkers] = useState({});
+  const [hitMarkers, setHitMarkers] = useState({});
+  const [muted, setMutedState] = useState(() => isMuted());
   const [secondsLeft, setSecondsLeft] = useState(ROUND_DURATION_SECONDS);
   const boardRef = useRef(null);
   const spawnTimeoutRef = useRef(null);
   const scheduleNextSpawnRef = useRef(() => {});
   const hideTimeoutsRef = useRef({});
   const missMarkerTimeoutsRef = useRef({});
+  const hitMarkerTimeoutsRef = useRef({});
   const activeSpawnsRef = useRef({});
   const lastResolvedSpawnRef = useRef({ windowId: '', spriteUrl: '' });
   const performanceRef = useRef({ totalResponseMs: 0, resolvedCount: 0 });
@@ -118,6 +123,9 @@ export default function GameBoard({
     setMissMarkers({});
     Object.values(missMarkerTimeoutsRef.current).forEach((timeoutId) => clearTimeout(timeoutId));
     missMarkerTimeoutsRef.current = {};
+    setHitMarkers({});
+    Object.values(hitMarkerTimeoutsRef.current).forEach((timeoutId) => clearTimeout(timeoutId));
+    hitMarkerTimeoutsRef.current = {};
     activeSpawnsRef.current = {};
     setActiveSpawns({});
     setSecondsLeft(ROUND_DURATION_SECONDS);
@@ -153,6 +161,36 @@ export default function GameBoard({
       });
       delete missMarkerTimeoutsRef.current[windowId];
     }, MISS_MARKER_MS);
+  }, []);
+
+  const showHitMarker = useCallback((windowId) => {
+    setHitMarkers((prev) => ({ ...prev, [windowId]: true }));
+
+    if (hitMarkerTimeoutsRef.current[windowId]) {
+      clearTimeout(hitMarkerTimeoutsRef.current[windowId]);
+    }
+
+    hitMarkerTimeoutsRef.current[windowId] = setTimeout(() => {
+      setHitMarkers((prev) => {
+        if (!prev[windowId]) return prev;
+        const next = { ...prev };
+        delete next[windowId];
+        return next;
+      });
+      delete hitMarkerTimeoutsRef.current[windowId];
+    }, HIT_MARKER_MS);
+  }, []);
+
+  useEffect(() => {
+    const hitTimeouts = hitMarkerTimeoutsRef.current;
+    return () => Object.values(hitTimeouts).forEach((timeoutId) => clearTimeout(timeoutId));
+  }, []);
+
+  const toggleMuted = useCallback(() => {
+    setMutedState((prev) => {
+      setMuted(!prev);
+      return !prev;
+    });
   }, []);
 
   useEffect(() => {
@@ -247,6 +285,7 @@ export default function GameBoard({
           if (activeAtWindow && activeAtWindow.spawnedAt === spawnedAt) {
             recordResolution(Date.now() - activeAtWindow.spawnedAt, true);
             showMissMarker(chosenWindowId);
+            playMiss();
             lastResolvedSpawnRef.current = {
               windowId: chosenWindowId,
               spriteUrl: activeAtWindow.spriteUrl,
@@ -342,8 +381,11 @@ export default function GameBoard({
         ...prev,
         [spriteUrl]: (prev[spriteUrl] ?? 0) + 1,
       }));
+      showHitMarker(normalizedWindowId);
+      playHit();
+      navigator.vibrate?.(20);
     },
-    [recordResolution, roundOver],
+    [recordResolution, roundOver, showHitMarker],
   );
 
   return (
@@ -354,6 +396,15 @@ export default function GameBoard({
           <div className="missed-display">Missed: {missedCount}</div>
           <div className="avg-display">Avg React: {(averageResponseMs / 1000).toFixed(2)}s</div>
           <div className={`timer-display${roundOver ? ' done' : ''}`}>Time: {secondsLeft}s</div>
+          <button
+            type="button"
+            className="mute-btn"
+            onClick={toggleMuted}
+            aria-label={muted ? 'Sound off' : 'Sound on'}
+            aria-pressed={muted}
+          >
+            {muted ? '🔇' : '🔊'}
+          </button>
         </div>
       )}
       <div
@@ -384,6 +435,8 @@ export default function GameBoard({
                   windowId={windowId}
                   activeSpriteUrl={activeSpawns[windowId]?.spriteUrl ?? ''}
                   showMissMarker={Boolean(missMarkers[windowId])}
+                  showHitMarker={Boolean(hitMarkers[windowId])}
+                  wasHit={Boolean(hitMarkers[windowId])}
                   onWhack={handleWhack}
                   debugBounds={false}
                   renderSprite={renderSprites && !roundOver}
